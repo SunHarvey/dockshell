@@ -126,6 +126,12 @@ private enum DockShellVerification {
         let shaderData = try Data(contentsOf: shader)
         try require(!shaderData.isEmpty, "SwiftTerm resources were not packaged")
         print("PASS SwiftTerm resources: explicit application bundle, no build-path fallback")
+        #if DEBUG
+        if #available(macOS 14.4, *), arguments.contains("--ui-smoke") {
+            try await TerminalLaunchMenuVerification.run(l10n: chinese)
+            try await TerminalLaunchMenuVerification.run(l10n: english)
+        }
+        #endif
         let helperURL = appURL.appendingPathComponent("Contents/Helpers/dockshell-ssh-helper")
         let environment = ProcessInfo.processInfo.environment
         let specialModes = ["DOCKSHELL_CSV_IMPORT_TEST", "DOCKSHELL_SERVER_IMPORT_TEST", "DOCKSHELL_PERFORMANCE_TEST", "DOCKSHELL_NETWORK_RENDER_TEST", "DOCKSHELL_KEYCHAIN_RESTART_TEST", "DOCKSHELL_TABS_TEST", "DOCKSHELL_MIXED_TERMINALS_TEST", "DOCKSHELL_SPLIT_TEST", "DOCKSHELL_REORDER_TEST", "DOCKSHELL_LOCAL_TERMINAL_TEST", "DOCKSHELL_SFTP_TEST", "DOCKSHELL_SFTP_REMOTE_TEST", "DOCKSHELL_SFTP_BROWSER_TEST", "DOCKSHELL_SFTP_TRANSFER_TEST", "DOCKSHELL_TERMINAL_SETTINGS_TEST", "DOCKSHELL_TERMINAL_LOG_TEST", "DOCKSHELL_BATCH_COMMAND_TEST"]

@@ -42,11 +42,6 @@ public struct TerminalTabBarRepresentable: NSViewRepresentable {
     /// Shared strip height for ordinary tabs and tiled terminal labels.
     public static let preferredHeight: CGFloat = 32
 
-    /// Content width lets a new-tab menu sit directly after the final visible label.
-    public static func preferredWidth(itemCount: Int) -> CGFloat {
-        NativeTerminalTabBar.preferredWidth(itemCount: itemCount)
-    }
-
     public let items: [TerminalTabBarItem]
     public let selectedID: UUID?
     public let labels: TerminalTabBarLabels
@@ -82,6 +77,11 @@ public struct TerminalTabBarRepresentable: NSViewRepresentable {
         return view
     }
 
+    public func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSView, context: Context) -> CGSize? {
+        guard !fitsSingleTabToWidth, let bar = nsView as? NativeTerminalTabBar else { return nil }
+        return CGSize(width: min(proposal.width ?? bar.contentWidth, bar.contentWidth), height: Self.preferredHeight)
+    }
+
     public func updateNSView(_ nsView: NSView, context: Context) {
         (nsView as? NativeTerminalTabBar)?.update(items: items, selectedID: selectedID, labels: labels,
             identifierPrefix: identifierPrefix, fitsSingleTabToWidth: fitsSingleTabToWidth, reorderingID: reorderingID,
@@ -95,13 +95,11 @@ public struct TerminalTabBarRepresentable: NSViewRepresentable {
 
 @MainActor
 private final class NativeTerminalTabBar: NSView {
-    private static let tabWidth: CGFloat = 152
     private static let tabHeight: CGFloat = 28
     private static let spacing: CGFloat = 6
     private static let verticalInset: CGFloat = 2
-    static func preferredWidth(itemCount: Int) -> CGFloat {
-        16 + CGFloat(itemCount) * tabWidth + CGFloat(max(0, itemCount - 1)) * spacing
-    }
+    private static let sideInset: CGFloat = 8
+    private(set) var contentWidth: CGFloat = 0
     private let scroll = NSScrollView()
     private let stack = NSStackView()
     private var cells: [UUID: NativeTerminalTabCell] = [:]
@@ -137,7 +135,8 @@ private final class NativeTerminalTabBar: NSView {
         stack.alignment = .centerY
         stack.distribution = .fill
         stack.spacing = Self.spacing
-        stack.edgeInsets = NSEdgeInsets(top: Self.verticalInset, left: 8, bottom: Self.verticalInset, right: 8)
+        stack.edgeInsets = NSEdgeInsets(top: Self.verticalInset, left: Self.sideInset,
+                                       bottom: Self.verticalInset, right: Self.sideInset)
         scroll.documentView = stack
         addSubview(scroll)
         insertionMarker.wantsLayer = true
@@ -193,7 +192,7 @@ private final class NativeTerminalTabBar: NSView {
                 cell.onDragChanged = { [weak self] id, event in self?.trackDrag(id: id, event: event) ?? false }
                 cell.onDragEnded = { [weak self] event in self?.finishDrag(event: event) }
                 cell.onCancelDrag = { [weak self] in self?.cancelTracking() }
-                let width = cell.widthAnchor.constraint(equalToConstant: Self.tabWidth)
+                let width = cell.widthAnchor.constraint(equalToConstant: 0)
                 width.isActive = true
                 cellWidths[item.id] = width
                 cell.heightAnchor.constraint(equalToConstant: Self.tabHeight).isActive = true
@@ -206,6 +205,12 @@ private final class NativeTerminalTabBar: NSView {
             stack.setViews(desiredOrder.compactMap { cells[$0] }, in: .leading)
             order = desiredOrder
         }
+        let totalWidth = cells.values.reduce(2 * Self.sideInset) { $0 + $1.preferredWidth }
+            + CGFloat(max(0, order.count - 1)) * Self.spacing
+        if contentWidth != totalWidth {
+            contentWidth = totalWidth
+            invalidateIntrinsicContentSize()
+        }
         needsLayout = true
         layoutSubtreeIfNeeded()
         if selectionChanged, let selectedID, let cell = cells[selectedID] {
@@ -216,13 +221,17 @@ private final class NativeTerminalTabBar: NSView {
     override func layout() {
         super.layout()
         scroll.frame = bounds
-        let count = CGFloat(order.count)
-        // Grid cells can be narrower than an ordinary scrolling tab. Keep the single
-        // cell's close button in reach instead of clipping a fixed-width tab.
-        let tabWidth = fitsSingleTabToWidth && order.count == 1
-            ? min(Self.tabWidth, max(60, scroll.contentSize.width - 16)) : Self.tabWidth
-        for width in cellWidths.values where width.constant != tabWidth { width.constant = tabWidth }
-        let width = 16 + count * tabWidth + max(0, count - 1) * Self.spacing
+        var width = contentWidth
+        for (id, cell) in cells {
+            var tabWidth = cell.preferredWidth
+            if fitsSingleTabToWidth && order.count == 1 {
+                tabWidth = min(tabWidth, max(60, scroll.contentSize.width - 2 * Self.sideInset))
+                width = tabWidth + 2 * Self.sideInset
+            }
+            if let constraint = cellWidths[id], constraint.constant != tabWidth {
+                constraint.constant = tabWidth
+            }
+        }
         stack.frame = NSRect(x: 0, y: 0, width: width,
                              height: max(TerminalTabBarRepresentable.preferredHeight, scroll.contentSize.height))
     }
@@ -388,6 +397,11 @@ private final class NativeTerminalTabBar: NSView {
 /// Separate hit areas keep the close action from also selecting the tab.
 @MainActor
 private final class NativeTerminalTabCell: NSView {
+    private static let closeSize: CGFloat = 26
+    private static let closeInset: CGFloat = 3
+    private static let numberInset: CGFloat = 6
+    private static let gap: CGFloat = 3
+    private static let dotSize: CGFloat = 6
     let id: UUID
     var onSelect: ((UUID) -> Void)?
     var onClose: ((UUID) -> Void)?
@@ -402,6 +416,15 @@ private final class NativeTerminalTabCell: NSView {
     private var selected = false
     private var phase: SSHSessionPhase = .idle
     private var needsAttention = false
+
+    private var numberWidth: CGFloat { ordinalLabel.untruncatedWidth }
+    private func titleStart(showDot: Bool) -> CGFloat {
+        Self.numberInset + numberWidth + Self.gap + (showDot ? Self.dotSize + Self.gap : 0)
+    }
+    var preferredWidth: CGFloat {
+        let inset = max(titleStart(showDot: true), Self.closeSize + Self.closeInset)
+        return min(260, max(128, titleLabel.untruncatedWidth + 2 * inset))
+    }
 
     init(id: UUID, identifierPrefix: String) {
         self.id = id
@@ -472,21 +495,24 @@ private final class NativeTerminalTabCell: NSView {
 
     override func layout() {
         super.layout()
-        closeButton.frame = NSRect(x: max(0, bounds.width - 29), y: (bounds.height - 26) / 2, width: 26, height: 26)
+        let closeSize = Self.closeSize
+        closeButton.frame = NSRect(x: max(0, bounds.width - Self.closeInset - closeSize),
+                                   y: (bounds.height - closeSize) / 2, width: closeSize, height: closeSize)
         selectButton.frame = NSRect(x: 0, y: 0, width: max(0, closeButton.frame.minX), height: bounds.height)
-        let numberWidth = max(14, ordinalLabel.intrinsicContentSize.width)
         let numberHeight = min(bounds.height, ceil(ordinalLabel.intrinsicContentSize.height))
-        ordinalLabel.frame = NSRect(x: 9, y: (bounds.height - numberHeight) / 2,
+        ordinalLabel.frame = NSRect(x: Self.numberInset, y: (bounds.height - numberHeight) / 2,
                                    width: numberWidth, height: numberHeight)
-        dot.frame = NSRect(x: ordinalLabel.frame.maxX + 5, y: (bounds.height - 6) / 2, width: 6, height: 6)
+        dot.frame = NSRect(x: ordinalLabel.frame.maxX + Self.gap, y: (bounds.height - Self.dotSize) / 2,
+                           width: Self.dotSize, height: Self.dotSize)
         dot.isHidden = bounds.width < 92
-        // Symmetric insets keep the NAME centered in the whole tab, independent of
-        // the number's digit count, status dot, and the independent close hit area.
-        let inset = max(dot.isHidden ? ordinalLabel.frame.maxX + 5 : dot.frame.maxX + 7, 32)
-        // Let AppKit measure the larger title, including Chinese glyphs and descenders.
-        let titleHeight = min(bounds.height, ceil(titleLabel.intrinsicContentSize.height))
-        titleLabel.frame = NSRect(x: min(inset, bounds.width / 2), y: (bounds.height - titleHeight) / 2,
-                                 width: max(0, bounds.width - 2 * inset), height: titleHeight)
+        let left = titleStart(showDot: !dot.isHidden)
+        let right = closeButton.frame.minX
+        let titleSize = titleLabel.intrinsicContentSize
+        let titleWidth = min(titleLabel.untruncatedWidth, max(0, right - left))
+        // Center short names in the tab. Let longer ones use all space between the controls.
+        let x = max(left, min(bounds.midX - titleWidth / 2, right - titleWidth))
+        let titleHeight = min(bounds.height, ceil(titleSize.height))
+        titleLabel.frame = NSRect(x: x, y: (bounds.height - titleHeight) / 2, width: titleWidth, height: titleHeight)
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -569,6 +595,9 @@ private final class TabSelectionButton: NSButton {
 
 @MainActor
 private final class TabTitleField: NSTextField {
+    // With manual frames the text cell's drawing insets count toward the width.
+    var untruncatedWidth: CGFloat { ceil(cell?.cellSize.width ?? intrinsicContentSize.width) }
+
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 

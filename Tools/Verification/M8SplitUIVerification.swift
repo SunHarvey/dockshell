@@ -223,8 +223,9 @@ enum M8SplitUIVerification {
         }
         await factory.entries[1].gate?.release()
         try await waitUntil("The delayed visible B session did not finish connecting") { b.controller.phase == .connected }
-        try await waitUntil("B's local tab did not independently refresh its connection status") {
-            bSelect.toolTip?.contains(l10n.string(.sshConnected)) == true
+        try await waitUntil("B's tab tooltip did not show its server name and updated connection status") {
+            bSelect.toolTip?.contains("M8 B") == true
+                && bSelect.toolTip?.contains(l10n.string(.sshConnected)) == true
         }
         try check(window.firstResponder === aView && model.selectedSession?.id == ids[0]
                   && !bView.isHiddenOrHasHiddenAncestor,

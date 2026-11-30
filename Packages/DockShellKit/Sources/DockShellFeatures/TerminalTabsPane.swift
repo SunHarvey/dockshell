@@ -9,7 +9,9 @@ private func terminalTabItem(_ tab: TerminalWorkspaceTab, ordinal: Int, l10n: L1
         let profile = session.controller.profile
         let phase = l10n.string(l10n.sshPhaseKey(session.controller.phase))
         let endpoint = profile.map { $0.username + "@" + $0.host + ":" + String($0.port) } ?? ""
-        return TerminalTabBarItem(id: tab.id, title: profile?.name ?? "", tooltip: endpoint + " · " + phase,
+        let title = profile?.name ?? ""
+        let detail = endpoint + " · " + phase
+        return TerminalTabBarItem(id: tab.id, title: title, tooltip: title.isEmpty ? detail : title + "\n" + detail,
             phase: session.controller.phase, needsAttention: session.needsAttention, ordinal: ordinal)
     case .local(let controller):
         let phase: SSHSessionPhase
@@ -194,14 +196,10 @@ private struct TerminalTabsContent: View {
             // A connection's existing tab appears either here or in its grid cell.
             // There is no second, grouped tab or duplicate row of connection labels.
             if !model.isTiled {
-                GeometryReader { geometry in
-                    HStack(spacing: 2) {
-                        tabBar.frame(width: newTerminalMenu == nil ? geometry.size.width : min(
-                            TerminalTabBarRepresentable.preferredWidth(itemCount: model.tabs.count),
-                            max(0, geometry.size.width - 36)))
-                        if let newTerminalMenu { newTerminalMenu.frame(width: 28, height: 28) }
-                        Spacer(minLength: 0)
-                    }
+                HStack(spacing: 2) {
+                    tabBar.layoutPriority(1)
+                    if let newTerminalMenu { newTerminalMenu.frame(width: 28, height: 28) }
+                    Spacer(minLength: 0)
                 }
                 .frame(height: TerminalTabBarRepresentable.preferredHeight)
                 Divider()

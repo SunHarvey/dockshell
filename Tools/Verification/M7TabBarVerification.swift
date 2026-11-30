@@ -240,14 +240,17 @@ enum M7TabBarVerification {
         button(in: root, action: "close", id: id)?.performClick(nil)
         try check(fixture.closes == [id] && fixture.selections.isEmpty,
                   "A narrow grid tab's X did not retain its independent close action")
-        print("PASS tiled tab width: narrow labels retain centered names, left ordinals and independent close hit areas")
+        print("PASS tiled tab width: narrow labels retain single-line names, left ordinals and independent close hit areas")
     }
 
     private static func verifyNativeDrops() async throws {
-        let fixture = M7TabBarFixture(titles: ["A", "B", "C", "D"])
+        // A–D in the drag checks refer to the tabs' initial positions.
+        let fixture = M7TabBarFixture(titles: [
+            "staging-metrics-collector", "session", "本机终端", String(repeating: "very-long-server-", count: 12)
+        ])
         let ids = fixture.items.map(\.id)
         let root = NSHostingView(rootView: M7TabBarFixtureView(fixture: fixture, allowsReordering: true))
-        let window = makeWindow(root: root, width: 800)
+        let window = makeWindow(root: root, width: 1080)
         defer { window.contentView = nil; window.close() }
         try await waitUntil("The pointer-tracking fixture did not mount", root: root) {
             ordinalsMatch(items: fixture.items, root: root)
@@ -283,6 +286,18 @@ enum M7TabBarVerification {
                   "Dragging changed selection or invoked a close action")
         try checkIdentities(ids: ids, root: root, selects: selects, closes: closes)
         try checkGeometry(items: fixture.items, root: root)
+        guard let staging = field(in: root, role: "title", id: ids[0]),
+              let session = field(in: root, role: "title", id: ids[1]),
+              let veryLong = field(in: root, role: "title", id: ids[3]),
+              let stagingText = staging.cell, let longText = veryLong.cell,
+              let stagingTab = staging.superview, let shortTab = session.superview else {
+            throw failure("The reordered tab width fixture lost its title fields")
+        }
+        try check(staging.bounds.width >= stagingText.cellSize.width && stagingTab.bounds.width > shortTab.bounds.width,
+                  "Long server name needs \(stagingText.cellSize.width) pt, received \(staging.bounds.width) pt (tab \(stagingTab.bounds.width), short tab \(shortTab.bounds.width))")
+        try check(veryLong.bounds.width < longText.cellSize.width && veryLong.lineBreakMode == .byTruncatingTail,
+                  "An exceptionally long name was not constrained to a single truncated label")
+        print("PASS adaptive tab widths: long names fit, short names stay centered and extreme names truncate after reordering")
         try check(source.superview?.alphaValue == 1 && last.superview?.alphaValue == 1,
                   "A completed drag did not clear its source visual state")
 
@@ -556,9 +571,17 @@ enum M7TabBarVerification {
             try check(ordinal.stringValue == String(item.ordinal) && ordinal.alignment == .left
                         && numberRect.minX >= 0 && numberRect.maxX < cell.bounds.midX,
                       "A tab ordinal was not displayed at the left of its cell")
-            try check(title.stringValue == item.title && title.alignment == .center && titleRect.width > 0
-                        && abs(titleRect.midX - cell.bounds.midX) <= 0.5,
-                      "The session name was not centered in the full tab width")
+            try check(title.stringValue == item.title && title.alignment == .center
+                        && title.maximumNumberOfLines == 1 && titleRect.width > 0,
+                      "The tab lost its single-line title")
+            let textWidth = title.intrinsicContentSize.width
+            if textWidth <= cell.bounds.width / 2 {
+                try check(abs(titleRect.midX - cell.bounds.midX) <= 0.5,
+                          "A short server name was not centered in the full tab width")
+            } else if textWidth > titleRect.width {
+                try check(closeRect.minX - titleRect.maxX <= 6,
+                          "A truncated name left unused space beside the close control")
+            }
             try check(numberRect.maxX <= titleRect.minX && titleRect.maxX <= closeRect.minX
                         && closeRect.maxX <= cell.bounds.maxX && closeRect.midX > cell.bounds.midX,
                       "A tab title overlaps its left ordinal or right close hit area")

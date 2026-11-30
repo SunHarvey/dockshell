@@ -5430,13 +5430,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Open a local terminal or connect to a saved server in a new tab."
+            "value": "Open a local terminal, create a server, or connect to a saved server."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "新标签中打开本机终端或连接已保存的服务器。"
+            "value": "打开本机终端、新建服务器，或连接已保存的服务器。"
           }
         }
       }

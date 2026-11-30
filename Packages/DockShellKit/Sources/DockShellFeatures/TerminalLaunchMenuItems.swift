@@ -6,9 +6,11 @@ struct TerminalLaunchMenuItems: View {
     let profiles: [ServerProfile]
     let groups: [ServerGroup]
     let canOpenLocal: Bool
+    let canCreateServer: Bool
     let canConnect: Bool
     let l10n: L10n
     let openLocal: () -> Void
+    let createServer: () -> Void
     let connect: (UUID) -> Void
 
     var body: some View {
@@ -17,6 +19,11 @@ struct TerminalLaunchMenuItems: View {
         }
         .disabled(!canOpenLocal)
         .accessibilityIdentifier("dockshell.terminal.open-local")
+        Button(action: createServer) {
+            Label(l10n.string(.serverNew), systemImage: "plus")
+        }
+        .disabled(!canCreateServer)
+        .accessibilityIdentifier("dockshell.terminal.new-server")
         if !profiles.isEmpty {
             Divider()
             SavedServerMenuItems(profiles: profiles, groups: groups, canConnect: canConnect, connect: connect)

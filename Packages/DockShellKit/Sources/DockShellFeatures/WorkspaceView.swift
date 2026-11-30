@@ -149,10 +149,6 @@ public struct WorkspaceView: View {
             terminalLaunchChoices
             if tabs.tabs.isEmpty {
                 Divider()
-                Button { editor = ServerEditorRoute(profile: nil) } label: {
-                    Label(l10n.string(.serverNew), systemImage: "plus")
-                }
-                .disabled(model.isMutating || model.isLoading || model.hasLoadError)
                 Button { importRoute = ServerImportRoute(kind: .sshConfiguration) } label: {
                     Label(l10n.string(.importTitle), systemImage: "square.and.arrow.down")
                 }
@@ -178,8 +174,10 @@ public struct WorkspaceView: View {
     private var terminalLaunchChoices: some View {
         TerminalLaunchMenuItems(profiles: model.profiles, groups: model.groups,
             canOpenLocal: settings.isLoaded && tabs.canOpenLocalTerminal,
+            canCreateServer: !model.isLoading && !model.isMutating && !model.hasLoadError,
             canConnect: canConnectSavedServers,
             l10n: l10n, openLocal: openLocalTerminal,
+            createServer: { model.request(.newServer) },
             connect: connectSavedServer)
     }
 
