@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [codex/ci-050-compiler-diagnosis]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -22,7 +22,7 @@ jobs:
   test:
     name: Test on Apple Silicon
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 7
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
       DOCKSHELL_APP_OUTPUT_ROOT: ${{ github.workspace }}/Build/ci-app
@@ -44,80 +44,54 @@ jobs:
           grep -E 'Apple Swift version 6\.' Build/ci-logs/swift.txt
           sh Scripts/check-environment.sh 2>&1 | tee Build/ci-logs/environment.txt
 
-      - name: Verify release script guards
+      - name: Trace the app build on Xcode 26.6
         run: |
           set -euo pipefail
-          sh Scripts/test-release-scripts.sh 2>&1 | tee Build/ci-logs/release-guards.txt
-          sh Scripts/test-ci-release.sh 2>&1 | tee Build/ci-logs/ci-release-guards.txt
-          sh Scripts/test-dmg-packaging.sh 2>&1 | tee Build/ci-logs/dmg-guards.txt
-
-      - name: Build and run regression checks
-        run: |
-          set -euo pipefail
-          sh Scripts/test.sh 2>&1 | tee Build/ci-logs/tests.txt
-          export DOCKSHELL_ROOT="$GITHUB_WORKSPACE"
-          . Scripts/common.sh
-          bin_path=$(swift_build -c debug --show-bin-path)
-          test -x "$bin_path/dockshell-verify"
-          printf 'DOCKSHELL_TEST_BIN_PATH=%s\n' "$bin_path" >> "$GITHUB_ENV"
-
-      - name: Verify live terminal settings and real vim
-        run: |
-          set -euo pipefail
-          sh Scripts/test-terminal-settings.sh 2>&1 | tee Build/ci-logs/terminal-settings.txt
-
-      - name: Verify terminal logging integration and real vim
-        run: |
-          set -euo pipefail
-          sh Scripts/test-terminal-logging-integration.sh 2>&1 | tee Build/ci-logs/terminal-logging.txt
-
-      - name: Verify batch commands and isolated shell execution
-        run: |
-          set -euo pipefail
-          sh Scripts/test-batch-commands.sh 2>&1 | tee Build/ci-logs/batch-commands.txt
-
-      - name: Verify SSH configuration import with disposable fixtures
-        run: |
-          set -euo pipefail
-          sh Scripts/test-server-import.sh 2>&1 | tee Build/ci-logs/server-import.txt
-
-      - name: Verify CSV batch import with disposable fixtures
-        run: |
-          set -euo pipefail
-          sh Scripts/test-csv-import.sh 2>&1 | tee Build/ci-logs/csv-import.txt
-
-      - name: Verify isolated SSH and SFTP integration
-        run: |
-          set -euo pipefail
-          sh Scripts/test-sftp.sh 2>&1 | tee Build/ci-logs/sftp.txt
-
-      - name: Build and verify the DMG preview
-        id: package
-        run: |
-          set -euo pipefail
-          result_file="$RUNNER_TEMP/dockshell-ci-dmg-result.txt"
-          sh Scripts/release.sh --local-preview --result-file "$result_file" 2>&1 | tee Build/ci-logs/dmg-package.txt
-          test -s "$result_file"
-          result=$(cat "$result_file")
-          (cd "$result" && /usr/bin/shasum -a 256 -c SHA256SUMS) 2>&1 | tee -a Build/ci-logs/dmg-package.txt
-          version=$(/usr/libexec/PlistBuddy -c 'Print :version' "$result/ReleaseManifest.plist")
-          build=$(/usr/libexec/PlistBuddy -c 'Print :build' "$result/ReleaseManifest.plist")
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          [[ "$build" =~ ^[1-9][0-9]*$ ]]
-          dmg_name=$(sh Scripts/dmg-name.sh "$version" arm64)
-          dmg_path="$result/$dmg_name"
-          test -f "$dmg_path"
-          test ! -L "$dmg_path"
-          printf 'dmg_path=%s\n' "$dmg_path" >> "$GITHUB_OUTPUT"
-
-      - name: Upload the DMG without an outer archive
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: ${{ steps.package.outputs.dmg_path }}
-          archive: false
-          overwrite: true
-          if-no-files-found: error
-          retention-days: 7
+          sh Scripts/build.sh debug > Build/ci-logs/compiler.txt 2>&1 &
+          build_pid=$!
+          python3 -u - "$build_pid" <<'PYTHON' &
+          import os, re, shlex, subprocess, sys, time
+          monitored = int(sys.argv[1])
+          sampled = set()
+          while True:
+              try:
+                  os.kill(monitored, 0)
+              except ProcessLookupError:
+                  break
+              table = subprocess.check_output(['/bin/ps', '-ww', '-ax', '-o', 'pid=', '-o', 'etime=', '-o', 'time=', '-o', 'command='], text=True)
+              for row in table.splitlines():
+                  fields = row.split(None, 3)
+                  if len(fields) < 4:
+                      continue
+                  pid, elapsed, cpu, command = fields
+                  if ' -frontend -c ' not in command or 'swift-frontend' not in command or '/.build/app/' not in command:
+                      continue
+                  try:
+                      args = shlex.split(command)
+                  except ValueError:
+                      args = command.split()
+                  primary = [Path.rsplit('/', 1)[-1] for idx, Path in enumerate(args) if idx and args[idx-1] == '-primary-file']
+                  module = args[args.index('-module-name') + 1] if '-module-name' in args else ''
+                  cpu_seconds = sum(float(val) * 60 ** index for index, val in enumerate(reversed(cpu.split(':'))))
+                  print(f'{pid} elapsed={elapsed} cpu={cpu} {module} {primary}', flush=True)
+                  if cpu_seconds >= 40 and pid not in sampled:
+                      sampled.add(pid)
+                      sample = f'Build/ci-logs/sample-{pid}.txt'
+                      subprocess.run(['/usr/bin/sample', pid, '2', '5', '-file', sample], text=True, check=False)
+                      try:
+                          with open(sample) as stack:
+                              for line in list(stack)[17:95]:
+                                  print(line.rstrip())
+                      except FileNotFoundError:
+                          pass
+              tail = subprocess.check_output(['/usr/bin/tail', '-n', '4', 'Build/ci-logs/compiler.txt'], text=True)
+              print(tail, flush=True)
+              time.sleep(15)
+          PYTHON
+          tracker_pid=$!
+          trap 'kill "$tracker_pid" 2>/dev/null || true' EXIT
+          wait "$build_pid"
+          tail -20 Build/ci-logs/compiler.txt
 
       - name: Upload verification logs
         if: always()
