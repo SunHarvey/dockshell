@@ -80,8 +80,18 @@ static int nonblocking(int fd) {
 // guarantees a wakeup. Calls hold session->lock so destruction cannot race.
 static void wake_supervisor(ds_pty_session *session) {
     unsigned char byte = 1;
-    ssize_t ignored = write(session->wake_write, &byte, 1);
-    (void)ignored;
+    ssize_t result;
+    do { result = write(session->wake_write, &byte, 1); } while (result < 0 && errno == EINTR);
+}
+
+// Both read paths hold session->lock. The supervisor polls the input descriptor
+// whenever the ring has space, even with no registered reader. Only taking
+// bytes from a full ring can require re-enabling that descriptor in poll.
+static void consume_incoming(ds_pty_session *session, void *buffer, size_t count) {
+    int was_full = session->incoming.count == DS_RING_CAPACITY;
+    ring_take(&session->incoming, buffer, count);
+    session->consumed += count;
+    if (was_full && !session->finished) wake_supervisor(session);
 }
 
 // Detach under lock; invoke afterwards. Only the detached owner can finish a
@@ -100,11 +110,7 @@ static void complete_pending_read(ds_pty_session *session) {
         if (!error) {
             count = session->incoming.count;
             if (count > session->read_capacity) count = session->read_capacity;
-            if (count) {
-                ring_take(&session->incoming, bytes, count);
-                session->consumed += count;
-                if (!session->finished) wake_supervisor(session);
-            }
+            if (count) consume_incoming(session, bytes, count);
         }
         completion = session->read_completion;
         context = session->read_context;
@@ -550,7 +556,6 @@ int ds_pty_session_read_async(ds_pty_operation *operation, size_t capacity,
     session->read_capacity = capacity > DS_RING_CAPACITY ? DS_RING_CAPACITY : capacity;
     session->read_context = context;
     session->read_completion = completion;
-    if (!session->finished) wake_supervisor(session);
     pthread_mutex_unlock(&session->lock);
     complete_pending_read(session);
     return 0;
@@ -567,15 +572,30 @@ ssize_t ds_pty_session_read(ds_pty_operation *operation, void *buffer, size_t ca
     int error = operation->canceled ? ECANCELED : session->closing ? ECANCELED : session->failure;
     size_t count = error ? 0 : session->incoming.count;
     if (count > capacity) count = capacity;
-    if (count) {
-        ring_take(&session->incoming, buffer, count);
-        session->consumed += count;
-        if (!session->finished) wake_supervisor(session);
-    }
+    if (count) consume_incoming(session, buffer, count);
     session->reader_active = 0;
     pthread_mutex_unlock(&session->lock);
     if (error) { errno = error; return -1; }
     return (ssize_t)count;
+}
+
+// Under session->lock. If data was already queued, the supervisor is already
+// watching the writer for POLLOUT or has an outstanding wakeup.
+static void enqueue_outgoing(ds_pty_session *session, const void *bytes, size_t count) {
+    int was_empty = !session->outgoing.count;
+    ring_append(&session->outgoing, bytes, count);
+    session->enqueued += count;
+    if (was_empty) wake_supervisor(session);
+}
+
+int ds_pty_session_try_write(ds_pty_session *session, const void *buffer, size_t count) {
+    if (!count) return 1;
+    pthread_mutex_lock(&session->lock);
+    int ready = !session->closing && !session->write_eof && !session->eof && !session->failure &&
+                count <= DS_RING_CAPACITY - session->outgoing.count;
+    if (ready) enqueue_outgoing(session, buffer, count);
+    pthread_mutex_unlock(&session->lock);
+    return ready;
 }
 
 int ds_pty_session_write(ds_pty_operation *operation, const void *buffer, size_t count) {
@@ -590,10 +610,8 @@ int ds_pty_session_write(ds_pty_operation *operation, const void *buffer, size_t
         if (error) { pthread_mutex_unlock(&session->lock); errno = error; return -1; }
         size_t amount = DS_RING_CAPACITY - session->outgoing.count;
         if (amount > count) amount = count;
-        ring_append(&session->outgoing, position, amount);
+        enqueue_outgoing(session, position, amount);
         position += amount; count -= amount;
-        session->enqueued += amount;
-        wake_supervisor(session);
     }
     pthread_mutex_unlock(&session->lock);
     return 0;

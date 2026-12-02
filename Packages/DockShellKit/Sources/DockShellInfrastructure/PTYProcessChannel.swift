@@ -82,6 +82,7 @@ public actor PTYProcessChannel: SSHSessionChannel, LocalTerminalChannel {
     private var reading = false
     private var closed = false
     private var activeWriter: UUID?
+    private let writeQueue = ProcessWriteQueue()
     private struct Writer {
         let id: UUID
         let continuation: CheckedContinuation<Void, any Error>
@@ -200,6 +201,9 @@ public actor PTYProcessChannel: SSHSessionChannel, LocalTerminalChannel {
     }
 
     public func write(_ bytes: Data) async throws {
+        try Task.checkCancellation()
+        guard !closed else { throw PTYProcessError.closed }
+        if activeWriter == nil, writeQueue.tryEnqueue(bytes, in: reference.pointer) { return }
         let id = UUID()
         try await withTaskCancellationHandler {
             try Task.checkCancellation()
@@ -217,7 +221,7 @@ public actor PTYProcessChannel: SSHSessionChannel, LocalTerminalChannel {
             let operation = try PTYOperationReference(session: reference)
             try await withTaskCancellationHandler {
                 try Task.checkCancellation()
-                try await Self.blocking {
+                try await writeQueue.withBackpressure {
                     let result = bytes.withUnsafeBytes { buffer in
                         ds_pty_session_write(operation.pointer, buffer.baseAddress, buffer.count)
                     }

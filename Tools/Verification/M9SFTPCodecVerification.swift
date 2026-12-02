@@ -6,10 +6,14 @@ private struct M9CodecFailure: Error, CustomStringConvertible { let description:
 
 /// Deterministic adversarial peers exercise framing and correlation, not a real account.
 enum M9SFTPCodecVerification {
+    private static let connectionFrameLimit = 128
+    private static let connectionWriteByteLimit = 4 * 1_024 * 1_024
+
     static func run() async throws {
         try await verifyBinaryAndDirectory()
         try await verifyFileAttributes()
         try await verifyReorderedReplies()
+        try await verifyReusedHandle()
         try await verifyNegotiationAndFailures()
         try await verifyCancellationAndBounds()
         try await verifyPrematureReplyBounds()
@@ -53,7 +57,8 @@ enum M9SFTPCodecVerification {
     }
 
     private static func verifyReorderedReplies() async throws {
-        let peer = M9SFTPPeer(mode: .reversePair, fragment: 65_536)
+        // One complete reply plus the first 2–3 header bytes of the next reply.
+        let peer = M9SFTPPeer(mode: .reversePair, fragment: 34)
         let client = try await SFTPV3Client.connect(channel: peer)
         do {
             let firstPath = try RemotePath("/first"), secondPath = try RemotePath("/second")
@@ -114,11 +119,53 @@ enum M9SFTPCodecVerification {
         }
     }
 
+    private static func verifyReusedHandle() async throws {
+        for closeStatus: UInt32 in [0, 4] {
+            let peer = M9SFTPPeer(mode: .delayFirstClose, fragment: 5)
+            let client = try await SFTPV3Client.connect(channel: peer)
+            do {
+                let path = try RemotePath("/fixture")
+                let old = try await client.openFile(path, options: .read)
+                let closing = Task { try await client.closeHandle(old) }
+                try await waitUntil { await peer.closedHandleCount() == 1 }
+                let new = try await client.openFile(path, options: .read)
+                try check(old.bytes == new.bytes, "The peer did not recycle its wire handle")
+                try await expect(.invalidHandle) { try await client.closeHandle(old) }
+                try await expect(.requestLimit) { _ = try await client.openFile(path, options: .read) }
+                await peer.completeFirstClose(status: closeStatus)
+                if closeStatus == 0 { try await closing.value }
+                else { try await expect(.status(closeStatus)) { try await closing.value } }
+                try await expect(.invalidHandle) { _ = try await client.attributes(of: old) }
+                _ = try await client.attributes(of: new)
+                try await client.closeHandle(new)
+                await client.shutdown()
+            } catch { await client.shutdown(); throw error }
+        }
+
+        let peer = M9SFTPPeer(mode: .normal, fragment: 4)
+        let client = try await SFTPV3Client.connect(channel: peer)
+        let path = try RemotePath("/fixture")
+        _ = try await client.openFile(path, options: .read)
+        try await expect(.invalidPacket) { _ = try await client.openFile(path, options: .read) }
+        try await waitUntil { await peer.isClosed() }
+
+        let delayed = M9SFTPPeer(mode: .delayFirstClose, fragment: 5)
+        let cancellable = try await SFTPV3Client.connect(channel: delayed)
+        let handle = try await cancellable.openFile(path, options: .read)
+        let closing = Task { try await cancellable.closeHandle(handle) }
+        try await waitUntil { await delayed.closedHandleCount() == 1 }
+        closing.cancel()
+        do { try await closing.value; throw M9CodecFailure(description: "A cancelled CLOSE completed") }
+        catch is CancellationError { }
+        try await waitUntil { await delayed.isClosed() }
+    }
+
     private static func verifyNegotiationAndFailures() async throws {
         let limits = M9SFTPPeer(mode: .limits, fragment: 3)
         let limited = try await SFTPV3Client.connect(channel: limits)
         let capabilities = await limited.capabilities
-        try check(capabilities.maximumReadBytes == 4096 && capabilities.maximumWriteBytes == 8192,
+        try check(capabilities.maximumReadBytes == 4096 && capabilities.maximumWriteBytes == 8192
+                  && capabilities.maximumOpenHandles == 2,
                   "Server limits were not negotiated")
         await limited.shutdown()
 
@@ -162,10 +209,15 @@ enum M9SFTPCodecVerification {
     private static func verifyCancellationAndBounds() async throws {
         let peer = M9SFTPPeer(mode: .hold, fragment: 4)
         let client = try await SFTPV3Client.connect(channel: peer)
-        let operations = (0..<32).map { index in
+        let fileRequests = SFTPTransferLimits.concurrentFiles * SFTPTransferLimits.requestsPerFile
+        try check(fileRequests < connectionFrameLimit, "File windows left no room for SFTP control requests")
+        let largestWriteFrame = 32_768 + 1_053 // Chunk, maximum handle and all framing.
+        try check(fileRequests * largestWriteFrame < connectionWriteByteLimit,
+                  "Concurrent upload windows exhausted the shared send buffer")
+        let operations = (0..<connectionFrameLimit).map { index in
             Task { try await client.canonicalPath(RemotePath("/pending-\(index)")) }
         }
-        try await waitUntil { await peer.requestCount() == 32 }
+        try await waitUntil { await peer.requestCount() == connectionFrameLimit }
         try await expect(.requestLimit) { _ = try await client.canonicalPath(RemotePath("/overflow")) }
         operations[0].cancel()
         do { _ = try await operations[0].value; throw M9CodecFailure(description: "Cancelled SFTP request completed") }
@@ -201,8 +253,10 @@ enum M9SFTPCodecVerification {
         for largeFrames in [false, true] {
             let peer = M9SFTPPeer(mode: .blockedWrites, fragment: 65_536)
             let client = try await SFTPV3Client.connect(channel: peer)
-            let count = largeFrames ? 31 : 32
             let path = try RemotePath(largeFrames ? "/" + String(repeating: "a", count: 32_767) : "/fixture")
+            // Each frame contains a length, type, request ID and one or two path strings.
+            let frameBytes = 9 + (4 + path.bytes.count) * (largeFrames ? 2 : 1)
+            let count = min(connectionFrameLimit, connectionWriteByteLimit / frameBytes)
             do {
                 for index in 1...count {
                     let operation = Task {
@@ -218,7 +272,7 @@ enum M9SFTPCodecVerification {
                 }
                 let before = await client.statistics()
                 try check(before.pendingRequests == 0 && before.outstandingWrites == count
-                          && before.outstandingWriteBytes <= 2_097_152,
+                          && before.outstandingWriteBytes == count * frameBytes,
                           "Premature SFTP replies released the outbound resource budget")
                 try await expect(.requestLimit) {
                     if largeFrames { try await client.rename(path, to: path, replaceExisting: false) }
@@ -260,7 +314,7 @@ private actor M9WeakSFTPClient {
 /// An intentionally small adversarial peer. It returns canned v3 messages and
 /// captures requests; it does not use production encoders to generate responses.
 private actor M9SFTPPeer: SFTPByteChannel {
-    enum Mode: Sendable { case normal, reversePair, limits, smallPacketLimits, blockedWrites, wrongExtensionVersion, wrongVersion, oversized,
+    enum Mode: Sendable { case normal, reversePair, delayFirstClose, limits, smallPacketLimits, blockedWrites, wrongExtensionVersion, wrongVersion, oversized,
         duplicateExtension, truncated, wrongID, wrongResponse, malformedName, hold, holdHandshake,
         attributeMissing, attributeDenied, attributeTrailing, attributeUnknownFlags, attributeTruncated, attributeWrongType }
     private let mode: Mode
@@ -274,6 +328,7 @@ private actor M9SFTPPeer: SFTPByteChannel {
     private var initialized = false
     private var count = 0
     private var handleCloses = 0
+    private var firstCloseID: UInt32?
     private var directoryPage = false
     private var reverse: [(UInt32, Data)] = []
     private var lastOffset: UInt64 = 0
@@ -304,7 +359,7 @@ private actor M9SFTPPeer: SFTPByteChannel {
             let version = mode == .wrongExtensionVersion ? "2" : "1"
             body += Self.string(Data("posix-rename@openssh.com".utf8)) + Self.string(Data(version.utf8))
             if mode == .duplicateExtension { body += Self.string(Data("posix-rename@openssh.com".utf8)) + Self.string(Data("1".utf8)) }
-            if mode == .limits || mode == .smallPacketLimits {
+            if mode == .limits || mode == .smallPacketLimits || mode == .delayFirstClose {
                 body += Self.string(Data("limits@openssh.com".utf8)) + Self.string(Data("1".utf8))
             }
             append(Self.frame(body)); return
@@ -324,7 +379,9 @@ private actor M9SFTPPeer: SFTPByteChannel {
             if mode == .reversePair {
                 reverse.append((id, path))
                 if reverse.count == 2 {
-                    for value in reverse.reversed() { append(Self.name(value.0, value.1)) }
+                    var replies = Data()
+                    for value in reverse.reversed() { replies.append(Self.name(value.0, value.1)) }
+                    append(replies)
                     reverse.removeAll()
                 }
             } else { append(Self.name(id, path)) }
@@ -369,12 +426,15 @@ private actor M9SFTPPeer: SFTPByteChannel {
         } else if type == 6 {
             _ = try reader.string(); lastOffset = try reader.wide(); lastBytes = try reader.string()
             append(Self.status(id, 0))
-        } else if type == 4 { handleCloses += 1; append(Self.status(id, 0)) }
-        else if type == 200, mode == .limits || mode == .smallPacketLimits {
+        } else if type == 4 {
+            handleCloses += 1
+            if mode == .delayFirstClose && handleCloses == 1 { firstCloseID = id }
+            else { append(Self.status(id, 0)) }
+        } else if type == 200, mode == .limits || mode == .smallPacketLimits || mode == .delayFirstClose {
             let packet: UInt64 = mode == .smallPacketLimits ? 4096 : 262_144
             let read: UInt64 = mode == .smallPacketLimits ? 32_768 : 4096
             let write: UInt64 = mode == .smallPacketLimits ? 32_768 : 8192
-            append(Self.frame(Data([201]) + Self.word(id) + Self.wide(packet) + Self.wide(read) + Self.wide(write) + Self.wide(16)))
+            append(Self.frame(Data([201]) + Self.word(id) + Self.wide(packet) + Self.wide(read) + Self.wide(write) + Self.wide(2)))
         } else { append(Self.status(id, 0)) }
     }
 
@@ -390,11 +450,16 @@ private actor M9SFTPPeer: SFTPByteChannel {
     func requestCount() -> Int { count }
     func hasInit() -> Bool { initialized }
     func closedHandleCount() -> Int { handleCloses }
+    func completeFirstClose(status: UInt32) {
+        if let id = firstCloseID { firstCloseID = nil; append(Self.status(id, status)) }
+    }
     func lastWrite() -> (UInt64, Data) { (lastOffset, lastBytes) }
     func attributeRequests() -> [(UInt8, Data)] { attributesRead }
     private func take(_ capacity: Int) -> Data {
         let count = min(min(capacity, fragment), buffer.count)
-        let bytes = Data(buffer.prefix(count)); buffer = Data(buffer.dropFirst(count)); return bytes
+        let bytes = buffer.prefix(count)
+        buffer = count == buffer.count ? Data() : buffer.dropFirst(count)
+        return bytes
     }
     private func append(_ bytes: Data) {
         buffer.append(bytes)

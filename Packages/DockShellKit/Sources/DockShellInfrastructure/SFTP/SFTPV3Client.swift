@@ -26,9 +26,10 @@ public actor SFTPV3Client: SFTPClient {
     private var nextID: UInt32 = 1
     private var outstandingWrites = 0
     private var outstandingWriteBytes = 0
-    private var handles = Set<Data>()
+    private var handles: [Data: SFTPHandle] = [:]
+    private var nextHandleGeneration: UInt64 = 1
     private var openingHandles = 0
-    private var maximumHandles = 16
+    private var closingHandles = 0
     private struct Pending: Sendable {
         let expectation: Expectation
         let continuation: CheckedContinuation<Response, any Error>
@@ -171,14 +172,29 @@ public actor SFTPV3Client: SFTPClient {
         try requireHandle(handle)
         guard !data.isEmpty, data.count <= capabilities.maximumWriteBytes,
               UInt64(data.count) <= UInt64.max - offset else { throw SFTPError.invalidArgument }
-        let body = SFTPWire.string(handle.bytes) + SFTPWire.uint64(offset) + SFTPWire.string(data)
-        try await requireSuccess(request(type: 6, payload: body, expecting: .status))
+        let response = try await request(expecting: .status) { id in
+            try SFTPWire.writeFrame(id: id, handle: handle.bytes, offset: offset, data: data)
+        }
+        try await requireSuccess(response)
     }
 
     public func closeHandle(_ handle: SFTPHandle) async throws {
         try requireHandle(handle)
-        defer { handles.remove(handle.bytes) }
-        try await requireSuccess(request(type: 4, payload: SFTPWire.string(handle.bytes), expecting: .status))
+        // The peer can recycle these bytes for a new OPEN before this CLOSE
+        // resumes. Retire this lifetime now; keep its budget until the reply.
+        handles.removeValue(forKey: handle.bytes)
+        closingHandles += 1
+        defer { closingHandles -= 1 }
+        do {
+            try await requireSuccess(request(type: 4, payload: SFTPWire.string(handle.bytes), expecting: .status))
+        } catch SFTPError.requestLimit {
+            // Admission can fail before a CLOSE is sent. The original handle is then still open.
+            if !closed {
+                guard handles[handle.bytes] == nil else { await fail(.invalidPacket); throw SFTPError.invalidPacket }
+                handles[handle.bytes] = handle
+            }
+            throw SFTPError.requestLimit
+        }
     }
 
     public func removeFile(_ path: RemotePath) async throws {
@@ -197,7 +213,7 @@ public actor SFTPV3Client: SFTPClient {
 
     private func reserveHandle() throws {
         guard !closed else { throw SFTPError.connectionClosed }
-        guard handles.count + openingHandles < maximumHandles else { throw SFTPError.requestLimit }
+        guard handles.count + openingHandles + closingHandles < capabilities.maximumOpenHandles else { throw SFTPError.requestLimit }
         openingHandles += 1
     }
 
@@ -220,16 +236,19 @@ public actor SFTPV3Client: SFTPClient {
 
     private func requireHandle(_ handle: SFTPHandle) throws {
         guard !closed else { throw SFTPError.connectionClosed }
-        guard handle.sessionID == sessionID, handles.contains(handle.bytes) else { throw SFTPError.invalidHandle }
+        guard handle.sessionID == sessionID, handles[handle.bytes] == handle else { throw SFTPError.invalidHandle }
     }
 
     private func register(_ response: Response) async throws -> SFTPHandle {
         guard !closed else { throw SFTPError.connectionClosed }
         guard case .handle(let bytes) = response else { return try await operationError(response) }
-        guard handles.count < maximumHandles, handles.insert(bytes).inserted else {
+        guard handles.count < capabilities.maximumOpenHandles, handles[bytes] == nil else {
             await fail(.invalidPacket); throw SFTPError.invalidPacket
         }
-        return SFTPHandle(sessionID: sessionID, bytes: bytes)
+        let handle = SFTPHandle(sessionID: sessionID, bytes: bytes, generation: nextHandleGeneration)
+        nextHandleGeneration &+= 1
+        handles[bytes] = handle
+        return handle
     }
 
     private func requireSuccess(_ response: Response) async throws {
@@ -244,18 +263,25 @@ public actor SFTPV3Client: SFTPClient {
     }
 
     private func request(type: UInt8, payload: Data, expecting expectation: Expectation) async throws -> Response {
+        try await request(expecting: expectation) { id in
+            try SFTPWire.frame(Data([type]) + SFTPWire.uint32(id) + payload)
+        }
+    }
+
+    private func request(expecting expectation: Expectation, makePacket: (UInt32) throws -> Data) async throws -> Response {
         do { return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             guard !closed else { throw SFTPError.connectionClosed }
-            guard pending.count < 32 else { throw SFTPError.requestLimit }
+            guard pending.count < SFTPWire.maximumOutstandingFrames else { throw SFTPError.requestLimit }
             var id = nextID
             while pending[id] != nil { id &+= 1 }
             nextID = id &+ 1
-            let packet = try SFTPWire.frame(Data([type]) + SFTPWire.uint32(id) + payload)
+            let packet = try makePacket(id)
             // A peer can guess IDs and reply while our writer is blocked. Keep
             // send ownership independent of pending replies, including tasks
             // which have not yet entered the writer actor.
-            guard outstandingWrites < 32, packet.count <= 2_097_152 - outstandingWriteBytes else {
+            guard outstandingWrites < SFTPWire.maximumOutstandingFrames,
+                  packet.count <= SFTPWire.maximumOutstandingWriteBytes - outstandingWriteBytes else {
                 await fail(.requestLimit)
                 throw SFTPError.requestLimit
             }
@@ -299,7 +325,7 @@ public actor SFTPV3Client: SFTPClient {
             switch type {
             case 101:
                 let code = try reader.uint32()
-                _ = try reader.string(); _ = try reader.string(maximum: 1024)
+                try reader.skipString(); try reader.skipString(maximum: 1024)
                 response = .status(code)
             case 102: response = .handle(try reader.string(maximum: 1024))
             case 103:
@@ -312,7 +338,7 @@ public actor SFTPV3Client: SFTPClient {
                 var entries: [SFTPDirectoryEntry] = []
                 for _ in 0..<count {
                     let name = try reader.string(maximum: 32_768)
-                    _ = try reader.string()
+                    try reader.skipString()
                     entries.append(SFTPDirectoryEntry(name: name, attributes: try reader.attributes()))
                 }
                 response = .names(entries)
@@ -351,8 +377,8 @@ public actor SFTPV3Client: SFTPClient {
             let writeSize = min(min(UInt64(32_768), write == 0 ? 32_768 : write), maximumPacketPayload)
             guard readSize > 0, writeSize > 0 else { throw SFTPError.invalidPacket }
             capabilities = SFTPCapabilities(supportsAtomicRename: capabilities.supportsAtomicRename,
-                                           maximumReadBytes: Int(readSize), maximumWriteBytes: Int(writeSize))
-            maximumHandles = Int(min(UInt64(16), open == 0 ? 16 : open))
+                                           maximumReadBytes: Int(readSize), maximumWriteBytes: Int(writeSize),
+                                           maximumOpenHandles: Int(min(UInt64(16), open == 0 ? 16 : open)))
         } catch { await fail((error as? SFTPError) ?? .invalidPacket); throw error }
     }
 

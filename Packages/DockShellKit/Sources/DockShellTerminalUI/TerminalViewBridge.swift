@@ -147,6 +147,11 @@ private final class DockShellTerminalView: SwiftTerm.TerminalView, TerminalSurfa
 
     func feed(_ bytes: ArraySlice<UInt8>) {
         guard let logCapture else { feed(byteArray: bytes); return }
+        guard logCapture.enabled else {
+            logBoundaries.track(bytes)
+            feed(byteArray: bytes)
+            return
+        }
         for segment in logBoundaries.segments(bytes) {
             feed(byteArray: segment)
             logCapture.didFeed(getTerminal())
@@ -182,7 +187,8 @@ private final class DockShellTerminalView: SwiftTerm.TerminalView, TerminalSurfa
     func setLogCapture(enabled: Bool, limit: Int) {
         guard let logCapture else { return }
         logCapture.updateBudget(limit)
-        if enabled { logCapture.resume(getTerminal()) } else { logCapture.pause(getTerminal()) }
+        if enabled { logCapture.resume(getTerminal(), hasPartialScalar: logBoundaries.hasPartialScalar) }
+        else { logCapture.pause(getTerminal()) }
     }
     func takeLogEvents() -> [TerminalLogEvent] { logCapture?.takeEvents() ?? [] }
     func logTail() -> TerminalLogTail { logCapture?.pendingSnapshot(getTerminal()) ?? .empty }

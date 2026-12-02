@@ -13,14 +13,62 @@ public actor OpenSSHConfigurationReader: SSHConfigurationReading {
 
     public func read(from url: URL?) throws -> ServerImportDocument {
         var parser = ConfigurationParser(home: home, localUser: localUser)
-        let nodes = try parser.load(url ?? home.appendingPathComponent(".ssh/config"))
-        return try parser.evaluate(nodes)
+        let file = try parser.load(url ?? home.appendingPathComponent(".ssh/config"))
+        return try parser.evaluate(file)
     }
 }
 
 private indirect enum ConfigurationNode {
     case option(String, [String], String)
-    case include([ConfigurationNode])
+    case include(ConfigurationFile)
+}
+
+/// Each file has its own Host scope. Keep the preamble and pattern blocks in
+/// source order, and index blocks that can apply only to explicitly named aliases.
+private struct ConfigurationFile {
+    private let nodes: [ConfigurationNode]
+    private var shared: [Range<Int>] = []
+    private var literal: [String: [Range<Int>]] = [:]
+
+    init(nodes: [ConfigurationNode]) {
+        self.nodes = nodes
+        var start = 0
+        var names: [String]?
+        for (index, node) in nodes.enumerated() {
+            guard case .option("host", let patterns, _) = node else { continue }
+            indexBlock(start..<index, names: names)
+            start = index
+            names = patterns.contains(where: Self.isPattern) ? nil : patterns
+        }
+        indexBlock(start..<nodes.count, names: names)
+    }
+
+    static func isPattern(_ name: String) -> Bool {
+        name.hasPrefix("!") || name.contains("*") || name.contains("?")
+    }
+
+    private mutating func indexBlock(_ block: Range<Int>, names: [String]?) {
+        guard !block.isEmpty else { return }
+        if let names {
+            for name in names where literal[name]?.last != block {
+                literal[name, default: []].append(block)
+            }
+        } else {
+            shared.append(block)
+        }
+    }
+
+    func visit(for alias: String, _ process: (ArraySlice<ConfigurationNode>) throws -> Void) rethrows {
+        var direct = (literal[alias] ?? [])[...]
+        for block in shared {
+            while let first = direct.first, first.lowerBound < block.lowerBound {
+                try process(nodes[first])
+                direct = direct.dropFirst()
+            }
+            try process(nodes[block])
+        }
+        for block in direct { try process(nodes[block]) }
+    }
 }
 
 private struct ConfigurationParser {
@@ -37,7 +85,7 @@ private struct ConfigurationParser {
 
     init(home: URL, localUser: String) { self.home = home; self.localUser = localUser }
 
-    mutating func load(_ url: URL) throws -> [ConfigurationNode] {
+    mutating func load(_ url: URL) throws -> ConfigurationFile {
         try Task.checkCancellation()
         guard url.isFileURL, !url.path.contains("\0") else { throw ServerImportError.invalidPath }
         let path = url.resolvingSymlinksInPath().path
@@ -73,8 +121,8 @@ private struct ConfigurationParser {
                 if key == "match" { hasMatch = true }
                 if key == "host" {
                     guard values.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 1024 }) else { throw ServerImportError.limitExceeded }
-                    if values.contains(where: { $0.contains("*") || $0.contains("?") || $0.hasPrefix("!") }) { patternRules += 1 }
-                    for value in values where !value.hasPrefix("!") && !value.contains("*") && !value.contains("?") {
+                    if values.contains(where: ConfigurationFile.isPattern) { patternRules += 1 }
+                    for value in values where !ConfigurationFile.isPattern(value) {
                         if seenAliases.insert(value).inserted { aliases.append(value) }
                         guard aliases.count <= 1000 else { throw ServerImportError.limitExceeded }
                     }
@@ -82,7 +130,7 @@ private struct ConfigurationParser {
                 result.append(.option(key, values, location))
             }
         }
-        return result
+        return ConfigurationFile(nodes: result)
     }
 
     private mutating func readFile(_ path: String) throws -> String {
@@ -171,15 +219,15 @@ private struct ConfigurationParser {
         return paths
     }
 
-    func evaluate(_ nodes: [ConfigurationNode]) throws -> ServerImportDocument {
+    func evaluate(_ file: ConfigurationFile) throws -> ServerImportDocument {
         var rows: [ServerImportRow] = []
         var steps = 0
         for alias in aliases {
             try Task.checkCancellation()
             var options: [String: String] = [:], identities: [String] = [], issues: [ServerImportIssue] = []
             var ignored: Set<String> = [], declared = false
-            func visit(_ nodes: [ConfigurationNode], initiallyActive: Bool) throws {
-                var active = initiallyActive
+            func visitBlock(_ nodes: ArraySlice<ConfigurationNode>) throws {
+                var active = true
                 for node in nodes {
                     steps += 1
                     guard steps <= 10_000_000 else { throw ServerImportError.limitExceeded }
@@ -187,7 +235,7 @@ private struct ConfigurationParser {
                     switch node {
                     case .include(let children):
                         // An inactive Include must not activate Host rules in its child.
-                        if active { try visit(children, initiallyActive: true) }
+                        if active { try children.visit(for: alias, visitBlock) }
                     case .option(let key, let args, let location):
                         if key == "host" {
                             active = Self.matches(alias, patterns: args)
@@ -215,7 +263,7 @@ private struct ConfigurationParser {
                     }
                 }
             }
-            try visit(nodes, initiallyActive: true)
+            try file.visit(for: alias, visitBlock)
             guard declared else { continue }
             // Match may affect previously declared hosts and can request another parse pass.
             // Until its semantics are supported, block the whole document's rows explicitly.

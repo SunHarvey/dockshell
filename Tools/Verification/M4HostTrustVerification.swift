@@ -114,6 +114,15 @@ enum M4HostTrustVerification {
         try await expecting(.storageUnavailable) { _ = try await reloaded.knownKeys(for: canonical) }
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
 
+        // Even an equal-length edit between lookup and launch must invalidate the format check.
+        _ = try await reloaded.knownKeys(for: canonical)
+        _ = try await reloaded.knownHostsFileURL()
+        var sameLength = valid
+        sameLength[sameLength.startIndex] = 0
+        try sameLength.write(to: url)
+        try await expecting(.storageCorrupt) { _ = try await reloaded.knownHostsFileURL() }
+        try valid.write(to: url)
+
         // The parser refuses corrupt or future-format records, preserving the original bytes on approval.
         for bad in ["# DockShell known_hosts v2\n", "# DockShell known_hosts v1\nexample.com ssh-ed25519 not-base64\n"] {
             let bytes = Data(bad.utf8)

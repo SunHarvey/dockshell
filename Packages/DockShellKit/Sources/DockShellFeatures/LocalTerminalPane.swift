@@ -7,6 +7,7 @@ struct LocalTerminalPane: View {
     @ObservedObject var controller: LocalTerminalController
     @ObservedObject var settings: TerminalSettingsViewModel
     let l10n: L10n
+    var manyTabs = false
     var onFocus: () -> Void = {}
 
     var body: some View {
@@ -23,7 +24,7 @@ struct LocalTerminalPane: View {
                     }
                     Spacer()
                     Button(l10n.string(.localTerminalRestart)) {
-                        controller.start(settings: settings.settings)
+                        controller.start(settings: settings.settings.forWorkspace(manyTabs: manyTabs))
                     }
                 }
                 .padding(.horizontal, 12).padding(.vertical, 8)
@@ -40,7 +41,7 @@ struct LocalTerminalPane: View {
             }
             TerminalViewRepresentable(
                 controller: controller,
-                settings: settings.settings,
+                settings: settings.settings.forWorkspace(manyTabs: manyTabs),
                 labels: l10n.terminalMenuLabels,
                 onFocus: onFocus
             )

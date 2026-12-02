@@ -119,6 +119,7 @@ enum M12ServerImportVerification {
         do { _ = try await cancelled.value; throw M12Failure(description: "Cancelled parse completed") }
         catch is CancellationError { }
         print("PASS SSH config safety: conditional Include, absent glob, cycles, limits, cancellation, multiple keys, Match/ProxyJump/crypto diagnostics, zero command execution")
+        try await verifyHostBlocks(reader, config: config)
 
         let repo = SQLiteServerRepository(url: root.appendingPathComponent("database/sessions.sqlite"))
         let credentials = TestCredentialStore()
@@ -173,6 +174,55 @@ enum M12ServerImportVerification {
         try check(try await reopened.snapshot() == snapshot, "Import did not persist after reopen")
         await reopened.close()
         print("PASS import persistence: atomic group reuse, duplicates, rename, mid-batch rollback, missing group, key preflight, zero credential writes, restart")
+    }
+
+    private static func verifyHostBlocks(_ reader: OpenSSHConfigurationReader, config: URL) async throws {
+        let inclusion = config.deletingLastPathComponent().appendingPathComponent("large.conf")
+        let defaults = """
+         HostName %h.example.invalid
+         User deploy
+         Port 2222
+         ServerAliveInterval 30
+         ServerAliveCountMax 3
+         TCPKeepAlive yes
+         ConnectTimeout 10
+         ConnectionAttempts 2
+         Compression no
+         ForwardAgent no
+        """
+        let aliases = (0..<1000).map { "vm" + String($0) }
+        let large = aliases.map { "Host " + $0 + "\n" + defaults }.joined(separator: "\n")
+        try Data(large.utf8).write(to: inclusion)
+        try Data("Include large.conf\n".utf8).write(to: config)
+        let result = try await reader.read(from: config)
+        try check(result.rows.map(\.name) == aliases && result.rows.allSatisfy {
+            $0.host == $0.name + ".example.invalid" && $0.username == "deploy" && $0.port == "2222" && $0.issues.isEmpty
+        }, "An 11,000-line included inventory changed order, host options or row count")
+
+        let mixed = """
+        Host first first second
+         IdentityFile /key-one
+         Port 22 33
+        Host connected-* first !second
+         IdentityFile /key-two
+         User wildcard
+        Host first
+         User later
+        Host *
+         User fallback
+        """
+        try Data(mixed.utf8).write(to: config)
+        let ordered = try await reader.read(from: config)
+        try check(ordered.rows.map(\.name) == ["first", "second"] && ordered.rows[0].username == "wildcard" &&
+            ordered.rows[0].keyPaths == ["/key-one", "/key-two"] && ordered.rows[0].issues.count == 1 &&
+            ordered.rows[1].username == "fallback" && ordered.rows[1].keyPaths == ["/key-one"],
+            "Duplicate literals, mixed Host selectors or source-order inheritance changed")
+
+        // The bound still applies when each alias genuinely needs to inspect the shared blocks.
+        let shared = "Host " + aliases.joined(separator: " ") + "\nHost never-*\n" + String(repeating: "Port 22\n", count: 10_001)
+        try Data(shared.utf8).write(to: config)
+        try await expecting(.limitExceeded) { _ = try await reader.read(from: config) }
+        print("PASS SSH Host block selection: 1,000 included hosts, interleaved literal/pattern order and bounded evaluation")
     }
 
     private static func expecting(_ expected: ServerImportError, _ action: () async throws -> Void) async throws {

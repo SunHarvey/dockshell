@@ -679,6 +679,14 @@ extension TerminalView {
             DispatchQueue.main.async { [weak self] in self?.updateTextBlinkLifecycle() }
             return
         }
+#if os(macOS)
+        if isHiddenOrHasHiddenAncestor {
+            textBlinkTimer?.invalidate()
+            textBlinkTimer = nil
+            textBlinkVisible = true
+            return
+        }
+#endif
         let blinkRows = visibleBlinkRows()
         let canBlink = window != nil && textBlinkApplicationActive
             && !textBlinkMotionReduced && !blinkRows.isEmpty

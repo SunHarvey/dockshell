@@ -55,3 +55,17 @@ public protocol TerminalLogStorage: Sendable {
     /// Publishes a new UTF-8 file atomically. Existing files are never silently overwritten.
     func export(_ snapshot: Data, to destination: URL) async throws
 }
+
+public struct TerminalLogUsage: Sendable {
+    public let totalBytes: Int64
+    public let reclaimableBytes: Int64
+    public init(totalBytes: Int64, reclaimableBytes: Int64) {
+        self.totalBytes = totalBytes
+        self.reclaimableBytes = reclaimableBytes
+    }
+}
+
+public protocol TerminalLogHistoryManaging: Sendable {
+    func usage() async throws -> TerminalLogUsage
+    func clearRetiredHistory() async throws
+}

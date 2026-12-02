@@ -28,6 +28,7 @@ public struct SFTPBrowserEntry: Identifiable, Hashable, Sendable {
     public var id: Data { nameBytes }
     public var isHidden: Bool { nameBytes.first == 46 }
     public var canOpen: Bool { kind == .directory || kind == .symlink || kind == .unknown }
+    var canTransfer: Bool { kind == .directory || kind == .file }
 
     public init(_ entry: SFTPDirectoryEntry) {
         nameBytes = entry.name
@@ -49,31 +50,7 @@ public struct SFTPBrowserEntry: Identifiable, Hashable, Sendable {
     public func hash(into hasher: inout Hasher) { hasher.combine(nameBytes) }
 }
 
-/// One-line, unambiguous display for untrusted remote names and paths. A literal
-/// backslash is escaped too, so it cannot imitate an escaped control byte.
-public enum SFTPBrowserText {
-    public static func display(_ bytes: Data) -> String {
-        guard let string = String(data: bytes, encoding: .utf8) else {
-            return bytes.map { byte in
-                if byte == 92 { return "\\\\" }
-                if (32...126).contains(byte) { return String(Unicode.Scalar(byte)) }
-                return String(format: "\\x%02X", byte)
-            }.joined()
-        }
-        return string.unicodeScalars.map { scalar in
-            if scalar.value == 92 { return "\\\\" }
-            // Joining characters are needed for emoji and connected scripts;
-            // bidi controls and the remaining invisible formats stay escaped.
-            if scalar.value == 0x200c || scalar.value == 0x200d { return String(scalar) }
-            switch scalar.properties.generalCategory {
-            case .control, .format, .lineSeparator, .paragraphSeparator:
-                return scalar.value <= 255 ? String(format: "\\x%02X", scalar.value)
-                    : "\\u{" + String(scalar.value, radix: 16, uppercase: true) + "}"
-            default: return String(scalar)
-            }
-        }.joined()
-    }
-}
+public typealias SFTPBrowserText = DockShellDomain.SFTPBrowserText
 
 /// One tab's lazily opened, read-only file connection. Navigation is serialized:
 /// a newer intent replaces the queued intent without canceling an in-flight RPC
@@ -101,16 +78,49 @@ public final class SFTPBrowserViewModel: ObservableObject {
     private var latestIntent = UUID()
     private struct Navigation { let id: UUID; let path: RemotePath }
     private var queuedNavigation: Navigation?
+    private var panelVisible = true
+    private var needsUploadRefresh = false
+    private var uploadsDuringNavigation: [SFTPTransferRequest] = []
+
+    private static func affectsListing(_ path: RemotePath, upload: SFTPTransferRequest) -> Bool {
+        let dest = upload.remotePath.bytes
+        let parent = dest.lastIndex(of: 47).map { Data(dest.prefix(max(1, dest.distance(from: dest.startIndex, to: $0)))) }
+        return parent == path.bytes || (upload.isDirectory && (path == upload.remotePath ||
+            path.bytes.starts(with: dest + Data([47]))))
+    }
+
+    func setPanelVisible(_ visible: Bool) {
+        panelVisible = visible
+        transfers?.progressPanelVisible = visible
+        refreshAfterUpload()
+    }
+    private func refreshAfterUpload() {
+        guard !isLoading, canNavigate, let currentPath else { return }
+        if uploadsDuringNavigation.contains(where: { Self.affectsListing(currentPath, upload: $0) }) {
+            needsUploadRefresh = true
+        }
+        uploadsDuringNavigation.removeAll()
+        guard needsUploadRefresh, panelVisible else { return }
+        needsUploadRefresh = false
+        refresh()
+    }
     private var transferObservation: AnyCancellable?
 
     public init(factory: any SFTPClientFactory, prompts: SSHConnectionPrompts, transfers: SFTPTransfersViewModel? = nil) {
         self.factory = factory
         self.prompts = prompts
         self.transfers = transfers
-        transferObservation = transfers?.$completedRevision.dropFirst().sink { [weak self] _ in
-            guard let self, self.canNavigate,
-                  self.transfers?.jobs.last(where: { $0.phase == .completed })?.request.direction == .upload else { return }
-            self.refresh()
+        transferObservation = transfers?.uploaded.sink { [weak self] event in
+            guard let self, self.profile?.id == event.0 else { return }
+            if isLoading {
+                // An upload can finish while an older READDIR or a navigation is in flight.
+                // Check the listing actually displayed when that operation settles.
+                if uploadsDuringNavigation.count < 100 { uploadsDuringNavigation.append(event.1) }
+                else { needsUploadRefresh = true }
+            } else if let currentPath, Self.affectsListing(currentPath, upload: event.1) {
+                needsUploadRefresh = true
+                refreshAfterUpload()
+            }
         }
     }
 
@@ -118,7 +128,13 @@ public final class SFTPBrowserViewModel: ObservableObject {
     public var canNavigate: Bool { phase == .ready && client != nil }
     public var canGoUp: Bool { currentPath.map { $0.bytes != Data([47]) } ?? false }
     public var visibleEntries: [SFTPBrowserEntry] {
-        entries.filter { (showHidden || !$0.isHidden) && (filter.isEmpty || $0.displayName.localizedStandardContains(filter)) }
+        let query = filter
+        let includeHidden = showHidden
+        if query.isEmpty {
+            guard !includeHidden, entries.contains(where: \.isHidden) else { return entries }
+            return entries.filter { !$0.isHidden }
+        }
+        return entries.filter { (includeHidden || !$0.isHidden) && $0.displayName.localizedStandardContains(query) }
     }
 
     /// Reopening a hidden panel never reauthenticates an existing or failed file
@@ -127,7 +143,7 @@ public final class SFTPBrowserViewModel: ObservableObject {
         guard self.profile != profile || phase == .idle else { return }
         let changed = self.profile != profile
         self.profile = profile
-        if changed { currentPath = nil; homePath = nil; entries = []; filter = "" }
+        if changed { uploadsDuringNavigation.removeAll(); needsUploadRefresh = false; currentPath = nil; homePath = nil; entries = []; filter = "" }
         beginConnection(profile: profile)
     }
 
@@ -171,7 +187,9 @@ public final class SFTPBrowserViewModel: ObservableObject {
     /// Ends only this tab's file connection and any pending file-authentication
     /// decisions. The owning terminal session is never accessed here.
     public func close() {
+        uploadsDuringNavigation.removeAll()
         stop()
+        needsUploadRefresh = false
         phase = .idle; isLoading = false; error = nil
     }
 
@@ -213,7 +231,10 @@ public final class SFTPBrowserViewModel: ObservableObject {
                     self?.error = .connection(Self.sanitized(error))
                 }
             }
-            if self?.generation == token { self?.isLoading = false; self?.connectionTask = nil }
+            if self?.generation == token {
+                self?.isLoading = false; self?.connectionTask = nil
+                self?.refreshAfterUpload()
+            }
         }
     }
 
@@ -244,7 +265,10 @@ public final class SFTPBrowserViewModel: ObservableObject {
                     if self?.latestIntent == job.id { self?.error = .operation(Self.sanitized(error)) }
                 }
             }
-            if self?.generation == token { self?.isLoading = false; self?.navigationTask = nil }
+            if self?.generation == token {
+                self?.isLoading = false; self?.navigationTask = nil
+                self?.refreshAfterUpload()
+            }
         }
     }
 

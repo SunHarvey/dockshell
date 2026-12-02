@@ -83,6 +83,11 @@ private struct BootstrapWorkspaceCommands: Commands {
             Button(bootstrap.container?.l10n.string(.menuAbout) ?? "About DockShell") {
                 NSApp.orderFrontStandardAboutPanel(options: [.version: ""])
             }
+            if let l10n = bootstrap.container?.l10n {
+                Button(l10n.string(.menuCheckUpdates)) {
+                    bootstrap.updateWindow.show(l10n: l10n)
+                }
+            }
         }
         if let container = bootstrap.container {
             WorkspaceCommands(model: container.workspace, l10n: container.l10n)
@@ -93,6 +98,7 @@ private struct BootstrapWorkspaceCommands: Commands {
 /// Loads and warms localization tables outside the UI actor before creating the workspace.
 @MainActor
 private final class AppBootstrap: ObservableObject {
+    let updateWindow = UpdateCheckWindow()
     @Published private(set) var container: AppContainer?
     @Published private(set) var errorDescription: String?
     private var isLoading = false

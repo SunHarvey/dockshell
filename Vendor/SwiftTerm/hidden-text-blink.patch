@@ -1,0 +1,37 @@
+--- a/Sources/SwiftTerm/Apple/AppleTerminalView.swift
++++ b/Sources/SwiftTerm/Apple/AppleTerminalView.swift
+@@ -679,6 +679,14 @@
+             DispatchQueue.main.async { [weak self] in self?.updateTextBlinkLifecycle() }
+             return
+         }
++#if os(macOS)
++        if isHiddenOrHasHiddenAncestor {
++            textBlinkTimer?.invalidate()
++            textBlinkTimer = nil
++            textBlinkVisible = true
++            return
++        }
++#endif
+         let blinkRows = visibleBlinkRows()
+         let canBlink = window != nil && textBlinkApplicationActive
+             && !textBlinkMotionReduced && !blinkRows.isEmpty
+--- a/Sources/SwiftTerm/Mac/MacTerminalView.swift
++++ b/Sources/SwiftTerm/Mac/MacTerminalView.swift
+@@ -589,6 +589,17 @@
+         needsDisplay = true
+     }
+ #endif
++
++    open override func viewDidHide() {
++        super.viewDidHide()
++        updateTextBlinkLifecycle()
++    }
++
++    open override func viewDidUnhide() {
++        super.viewDidUnhide()
++        updateTextBlinkLifecycle()
++        needsDisplay = true
++    }
+ 
+     open override func viewDidMoveToWindow() {
+         super.viewDidMoveToWindow()

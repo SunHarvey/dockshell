@@ -8,6 +8,7 @@ struct SSHSessionPane: View {
     @ObservedObject var prompts: SSHConnectionPrompts
     @ObservedObject var settings: TerminalSettingsViewModel
     let l10n: L10n
+    var manyTabs = false
     var onFocus: () -> Void = {}
 
     private var canReconnect: Bool {
@@ -26,7 +27,7 @@ struct SSHSessionPane: View {
 
     private func reconnectIfDisconnected() -> Bool {
         guard canReconnect, prompts.hostRequest == nil, prompts.passwordRequest == nil else { return false }
-        controller.reconnect(settings: settings.settings)
+        controller.reconnect(settings: settings.settings.forWorkspace(manyTabs: manyTabs))
         return true
     }
 
@@ -38,7 +39,7 @@ struct SSHSessionPane: View {
                     Image(systemName: "moon.zzz").foregroundStyle(.secondary)
                     Text(verbatim: l10n.string(.sshWakeChecking)).font(.callout)
                     Spacer()
-                    Button(l10n.string(.sshReconnect)) { controller.reconnect(settings: settings.settings) }
+                    Button(l10n.string(.sshReconnect)) { controller.reconnect(settings: settings.settings.forWorkspace(manyTabs: manyTabs)) }
                     Button(l10n.string(.ok)) { controller.dismissRecoveryNotice() }
                 }.padding(12).background(.tint.opacity(0.06))
             }
@@ -68,7 +69,7 @@ struct SSHSessionPane: View {
                 }.padding(12).background(showsError ? Color.orange.opacity(0.1) : Color.secondary.opacity(0.06))
             }
             TerminalViewRepresentable(controller: controller,
-                settings: settings.settings,
+                settings: settings.settings.forWorkspace(manyTabs: manyTabs),
                 labels: l10n.terminalMenuLabels,
                 onReturn: reconnectOnReturn, onFocus: onFocus)
                 .allowsHitTesting(prompts.hostRequest == nil && prompts.passwordRequest == nil)

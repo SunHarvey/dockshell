@@ -26,6 +26,7 @@ public struct TerminalSettings: Equatable, Codable, Sendable {
 
     public var fontName: String
     public var fontSize: Double
+    public var compactTabHistory: Bool
     public var scrollbackLines: Int
     public var theme: TerminalTheme
     public var logEnabled: Bool
@@ -38,7 +39,8 @@ public struct TerminalSettings: Equatable, Codable, Sendable {
         scrollbackLines: Int = 10_000,
         theme: TerminalTheme = .graphite,
         logEnabled: Bool = true,
-        logLimitMB: Int = 5
+        logLimitMB: Int = 5,
+        compactTabHistory: Bool = false
     ) {
         self.fontName = fontName
         self.fontSize = fontSize
@@ -46,9 +48,10 @@ public struct TerminalSettings: Equatable, Codable, Sendable {
         self.theme = theme
         self.logEnabled = logEnabled
         self.logLimitMB = logLimitMB
+        self.compactTabHistory = compactTabHistory
     }
 
-    private enum CodingKeys: String, CodingKey { case fontName, fontSize, scrollbackLines, theme, logEnabled, logLimitMB }
+    private enum CodingKeys: String, CodingKey { case fontName, fontSize, scrollbackLines, theme, logEnabled, logLimitMB, compactTabHistory }
 
     /// Version-one records predate logging. Preserve their existing appearance settings.
     public init(from decoder: any Decoder) throws {
@@ -57,8 +60,16 @@ public struct TerminalSettings: Equatable, Codable, Sendable {
         fontSize = try values.decode(Double.self, forKey: .fontSize)
         scrollbackLines = try values.decode(Int.self, forKey: .scrollbackLines)
         theme = try values.decode(TerminalTheme.self, forKey: .theme)
+        compactTabHistory = try values.decodeIfPresent(Bool.self, forKey: .compactTabHistory) ?? false
         logEnabled = try values.decodeIfPresent(Bool.self, forKey: .logEnabled) ?? true
         logLimitMB = try values.decodeIfPresent(Int.self, forKey: .logLimitMB) ?? 5
+    }
+
+    public func forWorkspace(manyTabs: Bool) -> TerminalSettings {
+        guard compactTabHistory && manyTabs else { return self }
+        var effective = self
+        effective.scrollbackLines = min(scrollbackLines, 2_000)
+        return effective
     }
 
     /// Validates stored and edited values; font availability is checked by the AppKit adapter.
@@ -79,7 +90,7 @@ public struct TerminalSettings: Equatable, Codable, Sendable {
         guard Self.logLimitRange.contains(logLimitMB) else { throw TerminalSettingsError.invalidLogLimit }
         return TerminalSettings(fontName: normalizedName, fontSize: fontSize,
                                 scrollbackLines: scrollbackLines, theme: theme,
-                                logEnabled: logEnabled, logLimitMB: logLimitMB)
+                                logEnabled: logEnabled, logLimitMB: logLimitMB, compactTabHistory: compactTabHistory)
     }
 }
 

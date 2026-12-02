@@ -100,7 +100,10 @@ public final class TerminalTabsViewModel: ObservableObject {
     /// Transient identity shared by this workspace's tab bars and tiled pane labels.
     /// Drag sources from another workspace cannot use this scope to reorder its tabs.
     public let reorderingID = UUID()
-    @Published public private(set) var tabs: [TerminalWorkspaceTab] = []
+    @Published public private(set) var tabs: [TerminalWorkspaceTab] = [] {
+        didSet { ordinals = Dictionary(uniqueKeysWithValues: tabs.enumerated().map { ($0.element.id, $0.offset + 1) }) }
+    }
+    private var ordinals: [UUID: Int] = [:]
     @Published public private(set) var selectedID: UUID?
     @Published public private(set) var arrangement: TerminalArrangement = .tabs
     @Published public private(set) var fileBrowserIDs: Set<UUID> = []
@@ -123,7 +126,7 @@ public final class TerminalTabsViewModel: ObservableObject {
 
     public var selectedTab: TerminalWorkspaceTab? {
         guard let selectedID else { return nil }
-        return tabs.first { $0.id == selectedID }
+        return ownedTabs[selectedID]
     }
 
     public var selectedSession: TerminalTabSession? { selectedTab?.session }
@@ -187,7 +190,7 @@ public final class TerminalTabsViewModel: ObservableObject {
     public func hideFiles(id: UUID) { fileBrowserIDs.remove(id) }
 
     /// Current one-based position. A closed or unknown session has no ordinal.
-    public func ordinal(for id: UUID) -> Int? { tabs.firstIndex { $0.id == id }.map { $0 + 1 } }
+    public func ordinal(for id: UUID) -> Int? { ordinals[id] }
 
     /// Reorders an existing connection without changing selection or its ownership.
     /// `index` is the final zero-based position after removal; out-of-range positions
@@ -216,7 +219,7 @@ public final class TerminalTabsViewModel: ObservableObject {
         tabs.append(tab)
         selectedID = session.id
         synchronizePresentationActivity()
-        session.controller.connect(to: profile, settings: settings)
+        session.controller.connect(to: profile, settings: settings.forWorkspace(manyTabs: tabs.count >= 4))
         return session.id
     }
 
@@ -233,7 +236,7 @@ public final class TerminalTabsViewModel: ObservableObject {
         tabs.append(tab)
         selectedID = tab.id
         synchronizePresentationActivity()
-        controller.start(settings: settings)
+        controller.start(settings: settings.forWorkspace(manyTabs: tabs.count >= 4))
         return tab.id
     }
 
@@ -343,16 +346,23 @@ public final class TerminalTabsViewModel: ObservableObject {
         var tokens = Set<AnyCancellable>()
         switch tab.content {
         case .local(let controller):
-            controller.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &tokens)
+            controller.$phase.removeDuplicates().dropFirst()
+                .sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &tokens)
+            controller.$error.map { $0 != nil }.removeDuplicates().dropFirst()
+                .sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &tokens)
         case .ssh(let session):
-            // Only state changes are forwarded. Raw terminal output is deliberately unpublished.
-            session.controller.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &tokens)
+            // Geometry and recovery banners belong to the individual pane.
+            session.controller.$phase.removeDuplicates().dropFirst()
+                .sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &tokens)
+            session.controller.$profile.removeDuplicates().dropFirst()
+                .sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &tokens)
             session.prompts.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &tokens)
             if let files = session.files {
-                files.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &tokens)
                 files.prompts.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &tokens)
                 if let transfers = files.transfers {
                     transfers.prompts.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &tokens)
+                    transfers.$hasWarnings.dropFirst()
+                        .sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &tokens)
                     transfers.$conflict.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &tokens)
                 }
             }

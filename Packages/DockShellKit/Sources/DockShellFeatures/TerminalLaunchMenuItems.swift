@@ -39,8 +39,9 @@ struct SavedServerMenuItems: View {
     let connect: (UUID) -> Void
 
     var body: some View {
+        let profilesByGroup = Dictionary(grouping: profiles, by: \.groupID)
         ForEach(groups) { group in
-            let members = profiles.filter { $0.groupID == group.id }
+            let members = profilesByGroup[group.id] ?? []
             Menu {
                 serverButtons(members)
             } label: {
@@ -49,7 +50,7 @@ struct SavedServerMenuItems: View {
             .disabled(!canConnect || members.isEmpty)
             .accessibilityIdentifier("dockshell.terminal.open-group." + group.id.uuidString)
         }
-        serverButtons(profiles.filter { $0.groupID == nil })
+        serverButtons(profilesByGroup[nil] ?? [])
     }
 
     private func serverButtons(_ servers: [ServerProfile]) -> some View {

@@ -265,7 +265,7 @@ public struct WorkspaceView: View {
                 } else if controller.profile != nil {
                     Button(l10n.string(.sshReconnect)) {
                         guard tabs.allSessions.contains(where: { $0 === session }) else { return }
-                        controller.reconnect(settings: settings.settings)
+                        controller.reconnect(settings: settings.settings.forWorkspace(manyTabs: tabs.tabs.count >= 4))
                     }
                 }
                 Button(l10n.string(.sshClose)) { tabs.closePane(id: session.id) }
@@ -273,7 +273,7 @@ public struct WorkspaceView: View {
             } else if let tab = tabs.selectedTab, let local = tab.localController {
                 Text(verbatim: l10n.string(.localTerminalTitle))
                 if local.phase == .exited || local.phase == .failed {
-                    Button(l10n.string(.localTerminalRestart)) { local.start(settings: settings.settings) }
+                    Button(l10n.string(.localTerminalRestart)) { local.start(settings: settings.settings.forWorkspace(manyTabs: tabs.tabs.count >= 4)) }
                 }
                 Button(l10n.string(.terminalClose)) { tabs.close(id: tab.id) }
                 Divider()

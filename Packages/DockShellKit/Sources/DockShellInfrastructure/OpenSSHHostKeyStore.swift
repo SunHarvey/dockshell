@@ -5,6 +5,8 @@ import Foundation
 /// Owns an OpenSSH-compatible known_hosts file, with atomic full-key approval and a cross-process lock.
 /// It never reads or changes the user's ~/.ssh/known_hosts or accepts a changed key implicitly.
 public actor OpenSSHHostKeyStore: HostKeyTrustStore {
+    // A path check reopens the file under the lock. Identical contents can reuse its format validation.
+    private var lastValidatedBytes: Data?
     private let url: URL
     private static let header = "# DockShell known_hosts v1\n"
     private static let maximumFileSize = 1_048_576
@@ -31,13 +33,13 @@ public actor OpenSSHHostKeyStore: HostKeyTrustStore {
     }
 
     public func knownHostsFileURL() throws -> URL {
-        try withLockedFile { _ in
+        try withLockedFile(validateOnly: true) { _ in
             if !FileManager.default.fileExists(atPath: url.path) { try write([:]) }
             return url
         }
     }
 
-    private func withLockedFile<Result>(_ operation: ([SSHHostEndpoint: [SSHHostKey]]) throws -> Result) throws -> Result {
+    private func withLockedFile<Result>(validateOnly: Bool = false, _ operation: ([SSHHostEndpoint: [SSHHostKey]]) throws -> Result) throws -> Result {
         try prepareDirectory()
         let lockURL = url.appendingPathExtension("lock")
         let descriptor = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, mode_t(0o600))
@@ -48,7 +50,7 @@ public actor OpenSSHHostKeyStore: HostKeyTrustStore {
               info.st_uid == getuid(), info.st_mode & 0o077 == 0,
               flock(descriptor, LOCK_EX | LOCK_NB) == 0 else { throw HostTrustError.storageUnavailable }
         defer { flock(descriptor, LOCK_UN) }
-        return try operation(read())
+        return try operation(read(validateOnly: validateOnly))
     }
 
     private func prepareDirectory() throws {
@@ -65,7 +67,7 @@ public actor OpenSSHHostKeyStore: HostKeyTrustStore {
         }
     }
 
-    private func read() throws -> [SSHHostEndpoint: [SSHHostKey]] {
+    private func read(validateOnly: Bool) throws -> [SSHHostEndpoint: [SSHHostKey]] {
         let descriptor = open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
         if descriptor < 0 {
             if errno == ENOENT { return [:] }
@@ -88,6 +90,7 @@ public actor OpenSSHHostKeyStore: HostKeyTrustStore {
             guard bytes.count + count <= Self.maximumFileSize else { throw HostTrustError.storageCorrupt }
             bytes.append(contentsOf: buffer.prefix(count))
         }
+        if validateOnly && bytes == lastValidatedBytes { return [:] }
         guard let text = String(data: bytes, encoding: .utf8), text.hasPrefix(Self.header) else {
             throw HostTrustError.storageCorrupt
         }
@@ -106,7 +109,8 @@ public actor OpenSSHHostKeyStore: HostKeyTrustStore {
                 records[endpoint, default: []].append(key)
             } catch { throw HostTrustError.storageCorrupt }
         }
-        return records.mapValues(Self.sorted)
+        lastValidatedBytes = bytes
+        return validateOnly ? [:] : records.mapValues(Self.sorted)
     }
 
     private static func endpoint(from name: String) throws -> SSHHostEndpoint {

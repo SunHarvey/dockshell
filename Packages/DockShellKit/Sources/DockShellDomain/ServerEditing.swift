@@ -40,6 +40,8 @@ public enum SecretChange: Sendable {
 
 /// Editable values. SecretChange must never be encoded or written to disk.
 public struct ServerDraft: Sendable {
+    private static let allowedHostCharacters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-_:[]%"))
+
     public var id: UUID
     public var name: String
     public var host: String
@@ -75,8 +77,7 @@ public struct ServerDraft: Sendable {
         guard !name.isEmpty, !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
             throw DockShellError.invalidName
         }
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-_:[]%"))
-        guard !host.isEmpty, !host.hasPrefix("-"), host.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+        guard !host.isEmpty, !host.hasPrefix("-"), host.unicodeScalars.allSatisfy({ Self.allowedHostCharacters.contains($0) }) else {
             throw DockShellError.invalidHost
         }
         guard let port = UInt16(port), port > 0 else { throw DockShellError.invalidPort }

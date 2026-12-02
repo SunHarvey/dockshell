@@ -13,12 +13,18 @@ private final class M92WeakTransfers {
 }
 
 private actor M92QueueClient: SFTPClient {
-    let capabilities = SFTPCapabilities(supportsAtomicRename: true)
+    let capabilities: SFTPCapabilities
     private var closed = false
+    init(maximumOpenHandles: Int = 16) {
+        capabilities = SFTPCapabilities(supportsAtomicRename: true, maximumOpenHandles: maximumOpenHandles)
+    }
     func isClosed() -> Bool { closed }
     func shutdown() { closed = true }
-    func canonicalPath(_ path: RemotePath) throws -> RemotePath { throw SFTPError.unsupportedOperation }
-    func listDirectory(_ path: RemotePath, maximumEntries: Int) throws -> [SFTPDirectoryEntry] { throw SFTPError.unsupportedOperation }
+    private(set) var listings = 0
+    func canonicalPath(_ path: RemotePath) throws -> RemotePath {
+        path.utf8String == "." ? try RemotePath("/captured/中文") : path
+    }
+    func listDirectory(_ path: RemotePath, maximumEntries: Int) throws -> [SFTPDirectoryEntry] { listings += 1; return [] }
     func openFile(_ path: RemotePath, options: SFTPOpenOptions, permissions: UInt32) throws -> SFTPHandle { throw SFTPError.unsupportedOperation }
     func read(_ handle: SFTPHandle, offset: UInt64, maximumBytes: Int) throws -> Data? { throw SFTPError.unsupportedOperation }
     func write(_ handle: SFTPHandle, offset: UInt64, data: Data) throws { throw SFTPError.unsupportedOperation }
@@ -65,11 +71,57 @@ private actor M92QueueFactory: SFTPClientFactory {
     }
 }
 
+/// Captures a known confirmed prefix while exposing a larger optimistic progress value.
+actor M92ResumableQueueEngine: SFTPResumableFileTransferring {
+    private(set) var started = Set<UUID>()
+    private(set) var resumed: [UUID: UInt64] = [:]
+    private(set) var discarded: [UUID] = []
+    private let checkpoints: [UUID: SFTPTransferCheckpoint]
+    init(checkpoints: [SFTPTransferCheckpoint] = []) {
+        self.checkpoints = Dictionary(uniqueKeysWithValues: checkpoints.map { ($0.requestID, $0) })
+    }
+    private var interrupted = Set<UUID>()
+    func interrupt(_ ids: [UUID]) { interrupted.formUnion(ids) }
+
+    func perform(_ request: SFTPTransferRequest, client: any SFTPClient, cancellation: SFTPTransferCancellation,
+                 progress: @escaping @Sendable (SFTPTransferProgress) async -> Void,
+                 resolveConflict: @escaping @Sendable (SFTPTransferConflict) async throws -> SFTPTransferDecision
+    ) async throws -> SFTPTransferOutcome { throw SFTPTransferError.unsupportedFile }
+
+    func performResumable(_ request: SFTPTransferRequest, checkpoint: SFTPTransferCheckpoint?, client: any SFTPClient,
+                         cancellation: SFTPTransferCancellation,
+                         progress: @escaping @Sendable (SFTPTransferProgress) async -> Void) async throws -> SFTPTransferOutcome {
+        started.insert(request.id)
+        if let checkpoint {
+            resumed[request.id] = checkpoint.confirmedBytes
+            return .completed
+        }
+        var bytes: UInt64 = 0
+        while true {
+            if await cancellation.isCancelled() { throw SFTPTransferError.cancelled }
+            let lost = interrupted.contains(request.id)
+            if await cancellation.isPauseRequested() || lost {
+                throw SFTPTransferSuspended(checkpoint: checkpoints[request.id] ?? .init(request: request), disconnected: lost)
+            }
+            await progress(.init(bytes: bytes, totalBytes: 1_000_000))
+            bytes += 1_000
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    func discard(_ checkpoint: SFTPTransferCheckpoint, client: (any SFTPClient)?) async -> [SFTPTransferLocation] {
+        discarded.append(checkpoint.requestID)
+        guard client == nil, let location = checkpoint.location else { return [] }
+        return [location]
+    }
+}
+
 private actor M92QueueEngine: SFTPFileTransferring {
-    enum Behavior: Sendable { case complete, progressBurst, conflict(Bool), cooperativeCancel, stalled, acknowledgedAfterCancel, uncertain, drainGate }
+    enum Behavior: Sendable { case complete, progressBurst, gated(UInt64), conflict(Bool), cooperativeCancel, stalled, acknowledgedAfterCancel, uncertain, drainGate }
     private let behaviors: [UUID: Behavior]
     private var requests: [SFTPTransferRequest] = []
     private var active = Set<UUID>()
+    private var released = Set<UUID>()
     private var maximumActive = 0
     private var taskWasCancelled = false
     private var decisions: [String] = []
@@ -78,6 +130,7 @@ private actor M92QueueEngine: SFTPFileTransferring {
     func recorded() -> [SFTPTransferRequest] { requests }
     func isActive(_ id: UUID) -> Bool { active.contains(id) }
     func maximumConcurrent() -> Int { maximumActive }
+    func finish(_ id: UUID) { released.insert(id) }
     func sawTaskCancellation() -> Bool { taskWasCancelled }
     func recordedDecisions() -> [String] { decisions }
     func isDraining() -> Bool { drainGate != nil }
@@ -94,6 +147,17 @@ private actor M92QueueEngine: SFTPFileTransferring {
         switch behaviors[request.id] ?? .complete {
         case .complete:
             await progress(SFTPTransferProgress(bytes: 10, totalBytes: 10, stage: .committing))
+            return .completed
+        case .gated(let bytes):
+            guard let peer = client as? M92QueueClient else { throw SFTPTransferError.notConnected }
+            await progress(SFTPTransferProgress(bytes: bytes, totalBytes: 100))
+            while !released.contains(request.id) {
+                try await cancellation.check()
+                guard !(await peer.isClosed()) else { throw SFTPTransferError.notConnected }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            try await cancellation.check()
+            guard !(await peer.isClosed()) else { throw SFTPTransferError.notConnected }
             return .completed
         case .progressBurst:
             for byte in 0..<2_000 {
@@ -171,17 +235,27 @@ private final class M92QueueTabFactory: TerminalSessionFactory {
 @MainActor
 enum M92TransferQueueVerification {
     static func run() async throws {
+        try await verifyParallelScheduling()
+        try await verifyWorkspaceBudgetAndIdleRetirement()
+        try await verifyUploadRefresh()
+        try await verifyServerHandleLimit()
+        try await verifyTargetOrdering()
+        try await verifyReadAfterWrite()
+        try await verifyFolderBarrier()
         try await verifySerialAndProgress()
+        try await verifyFilePauseAndRecovery()
         try await verifyConflictDecisions()
         try await verifyCancellationAndWarnings()
         try await verifyCommitOutcomes()
         try await verifyDraining()
         try await verifyLateConnect()
+        try await verifyConcurrentEnqueueDuringReconnect()
         try await verifyPromptCancellation()
         try await verifyOwnerCleanup()
         try await verifyTabCloseDecisions()
         try await verifyLimits()
-        print("PASS M9.2 queue: lazy independent connection, serial captured endpoints, bounded history and coalesced final progress")
+        print("PASS SFTP parallel queue: three mixed transfers, negotiated handle limit, one authentication, per-job progress, isolated cancellation, ordered uploads and exclusive folder budget")
+        print("PASS M9.2 queue: lazy connection, captured endpoints, bounded history and coalesced final progress")
         print("PASS M9.2 queue decisions: scoped conflict IDs, skip/rename/replace, cancellation pauses and warning retention")
         print("PASS M9.2 queue lifecycle: cooperative/forced cancellation, stale passwords, late-client retirement and owner cleanup")
     }
@@ -197,11 +271,185 @@ enum M92TransferQueueVerification {
         model.jobs.first { $0.id == id }?.phase
     }
 
+    private static func verifyParallelScheduling() async throws {
+        let prompts = SSHConnectionPrompts(), peer = M92QueueClient()
+        let factory = M92QueueFactory([peer, M92QueueClient()], prompts: prompts)
+        let requests = try (0..<5).map { index in
+            SFTPTransferRequest(direction: index.isMultiple(of: 2) ? .upload : .download,
+                localURL: URL(fileURLWithPath: "/selected/job-\(index)"),
+                remotePath: try RemotePath("/remote/job-\(index)"))
+        }
+        let gates = Dictionary(uniqueKeysWithValues: requests.enumerated().map { index, request in
+            (request.id, M92QueueEngine.Behavior.gated(UInt64(index + 1)))
+        })
+        let engine = M92QueueEngine(gates)
+        let model = SFTPTransfersViewModel(factory: factory, engine: engine, prompts: prompts)
+        model.enqueue(requests, profile: profile())
+        try await wait("The batch did not request authentication") { prompts.passwordRequest != nil }
+        prompts.answerPassword(id: prompts.passwordRequest!.id, bytes: Data("synthetic-transfer".utf8))
+        try await wait("Three independent files did not overlap with isolated progress") {
+            model.jobs.prefix(3).map { $0.progress?.bytes } == [1, 2, 3]
+        }
+        try check(await factory.count() == 1 && model.jobs.suffix(2).allSatisfy { $0.phase == .queued },
+                  "A parallel batch opened additional connections or started too many files")
+        await engine.finish(requests[0].id)
+        try await wait("The next file did not occupy the freed slot") { model.jobs[3].progress?.bytes == 4 }
+        model.cancel(id: requests[1].id)
+        try await wait("The cancelled file did not finish while its siblings remained active") {
+            model.jobs[1].phase == .cancelled
+        }
+        try check(model.isPaused && model.jobs.map(\.phase) == [.completed, .cancelled, .running, .running, .queued],
+                  "Cancelling one parallel file changed its siblings or admitted new work")
+        try check(!(await peer.isClosed()), "Cancelling one job closed the shared client under its siblings")
+        await engine.finish(requests[2].id)
+        await engine.finish(requests[3].id)
+        try await wait("Healthy siblings did not commit after another job was cancelled") {
+            !model.isActive && model.jobs[2].phase == .completed && model.jobs[3].phase == .completed
+        }
+        model.resume()
+        try await wait("Explicit resume did not admit the last file") {
+            prompts.passwordRequest != nil || model.jobs[4].progress != nil
+        }
+        if let prompt = prompts.passwordRequest {
+            prompts.answerPassword(id: prompt.id, bytes: Data("synthetic-transfer".utf8))
+        }
+        await engine.finish(requests[4].id)
+        try await wait("The last file did not complete") { model.jobs[4].phase == .completed && !model.isActive }
+        try check(await engine.maximumConcurrent() == 3 && model.completedRevision == 4,
+                  "The default transfer limit or committed job count changed")
+        await model.shutdown()
+    }
+
+    private static func verifyWorkspaceBudgetAndIdleRetirement() async throws {
+        let items = try (0..<9).map { try request("workspace-\($0)") }
+        let engine = M92QueueEngine(Dictionary(uniqueKeysWithValues: items.map { ($0.id, .gated(100)) }))
+        let peers = (0..<3).map { _ in M92QueueClient() }
+        let queues = peers.map { SFTPTransfersViewModel(factory: M92QueueFactory([$0]), engine: engine,
+            prompts: SSHConnectionPrompts(), idleConnectionTimeout: .milliseconds(80)) }
+        for index in queues.indices {
+            queues[index].enqueue(Array(items[index * 3..<(index + 1) * 3]), profile: profile())
+        }
+        try await wait("Six workspace slots were not used") { await engine.recorded().count >= 6 }
+        try check(await engine.recorded().count == 6, "More than six files admitted")
+        for item in items { await engine.finish(item.id) }
+        try await wait("Global admission stranded a queue") { queues.allSatisfy { !$0.hasUnfinished && !$0.isActive } }
+        try check(await engine.maximumConcurrent() == 6, "Workspace concurrency exceeded its budget")
+        for peer in peers { try await wait("Empty queue retained the SFTP connection") { await peer.isClosed() } }
+        for queue in queues { await queue.shutdown() }
+        print("PASS cross-tab SFTP: six shared slots, queued transfers drain, idle clients retire")
+    }
+
+    private static func verifyUploadRefresh() async throws {
+        let upload = try request("upload")
+        let download = SFTPTransferRequest(direction: .download, localURL: URL(fileURLWithPath: "/selected/download"),
+                                            remotePath: try RemotePath("/captured/中文/download"))
+        let engine = M92QueueEngine([upload.id: .gated(100), download.id: .gated(100)])
+        let queue = SFTPTransfersViewModel(factory: M92QueueFactory([M92QueueClient()]), engine: engine,
+                                           prompts: SSHConnectionPrompts())
+        let peer = M92QueueClient(), server = profile()
+        let browser = SFTPBrowserViewModel(factory: M92QueueFactory([peer]), prompts: SSHConnectionPrompts(), transfers: queue)
+        browser.start(profile: server)
+        try await wait("Missing directory listing") { browser.canNavigate && !browser.isLoading }
+        queue.enqueue([upload, download], profile: server)
+        try await wait("Expected two concurrent transfers") { await engine.recorded().count == 2 }
+        await engine.finish(download.id)
+        try await wait("Download did not complete") { queue.completedRevision == 1 }
+        try check(await peer.listings == 1, "Download refreshed the remote directory")
+        await engine.finish(upload.id)
+        try await wait("Earlier upload finishing last did not refresh its directory") { await peer.listings == 2 }
+        await queue.shutdown()
+        browser.close()
+    }
+
+    private static func verifyServerHandleLimit() async throws {
+        let requests = try (0..<4).map { try request("limited-\($0)") }
+        let factory = M92QueueFactory([M92QueueClient(maximumOpenHandles: 1)])
+        let engine = M92QueueEngine(Dictionary(uniqueKeysWithValues: requests.map { ($0.id, .gated(1)) }))
+        let model = SFTPTransfersViewModel(factory: factory, engine: engine, prompts: SSHConnectionPrompts())
+        model.enqueue(requests, profile: profile())
+        for (index, request) in requests.enumerated() {
+            try await wait("A file did not start under the negotiated limit") { await engine.isActive(request.id) }
+            try check(model.jobs.dropFirst(index + 1).allSatisfy { $0.phase == .queued },
+                      "The scheduler admitted more files than the server permits handles")
+            await engine.finish(request.id)
+        }
+        try await wait("The one-handle batch did not finish") { !model.hasUnfinished }
+        let peak = await engine.maximumConcurrent(), logins = await factory.count()
+        try check(peak == 1 && logins == 1 && model.jobs.allSatisfy { $0.phase == .completed },
+                  "A one-handle server did not finish on a single authenticated connection")
+        await model.shutdown()
+    }
+
+    private static func verifyTargetOrdering() async throws {
+        let target = try RemotePath("/shared/result.txt")
+        let writes = (0..<3).map { index in
+            SFTPTransferRequest(direction: .upload, localURL: URL(fileURLWithPath: "/source/\(index)"), remotePath: target)
+        }
+        let other = try request("unrelated")
+        let engine = M92QueueEngine(Dictionary(uniqueKeysWithValues: writes.map { ($0.id, .gated(1)) }))
+        let model = SFTPTransfersViewModel(factory: M92QueueFactory([M92QueueClient()]), engine: engine, prompts: SSHConnectionPrompts())
+        model.enqueue(writes + [other], profile: profile())
+        try await wait("A conflicting upload blocked an unrelated target") {
+            phase(model, other.id) == .completed && phase(model, writes[0].id) == .running
+        }
+        for (index, write) in writes.enumerated() {
+            try await wait("An ordered upload did not enter its slot") { await engine.isActive(write.id) }
+            try check(writes.dropFirst(index + 1).allSatisfy { phase(model, $0.id) == .queued },
+                      "More than one writer targeted the same remote file")
+            await engine.finish(write.id)
+        }
+        try await wait("Conflicting uploads did not drain") { model.jobs.allSatisfy { $0.phase == .completed } }
+        let starts = await engine.recorded()
+        try check(starts.filter { $0.remotePath == target }.map(\.id) == writes.map(\.id),
+                  "Same-target uploads did not commit in enqueue order")
+        await model.shutdown()
+    }
+
+    private static func verifyFolderBarrier() async throws {
+        let before = try request("before"), after = try request("after")
+        let folder = SFTPTransferRequest(direction: .download, localURL: URL(fileURLWithPath: "/selected/folder"),
+                                         remotePath: try RemotePath("/remote/folder"), isDirectory: true)
+        let engine = M92QueueEngine([before.id: .gated(1), folder.id: .gated(2)])
+        let model = SFTPTransfersViewModel(factory: M92QueueFactory([M92QueueClient()]), engine: engine, prompts: SSHConnectionPrompts())
+        model.enqueue([before, folder, after], profile: profile())
+        try await wait("The file before the folder did not start") { await engine.isActive(before.id) }
+        try check(model.jobs.map(\.phase) == [.running, .queued, .queued],
+                  "A folder or later file bypassed the tab's shared file budget")
+        await engine.finish(before.id)
+        try await wait("The folder did not start after earlier files completed") { await engine.isActive(folder.id) }
+        try check(model.jobs.map(\.phase) == [.completed, .running, .queued], "Another top-level job overlapped the folder")
+        await engine.finish(folder.id)
+        try await wait("The file after the folder did not complete") { model.jobs.allSatisfy { $0.phase == .completed } }
+        await model.shutdown()
+    }
+
+    private static func verifyReadAfterWrite() async throws {
+        let upload = try request("data")
+        let localCopy = URL(fileURLWithPath: "/download/copy.txt")
+        let download = SFTPTransferRequest(direction: .download, localURL: localCopy, remotePath: upload.remotePath)
+        let copy = SFTPTransferRequest(direction: .upload, localURL: localCopy, remotePath: try RemotePath("/other/copy.txt"))
+        let independent = try request("independent")
+        let engine = M92QueueEngine([upload.id: .gated(1), download.id: .gated(2)])
+        let model = SFTPTransfersViewModel(factory: M92QueueFactory([M92QueueClient()]), engine: engine, prompts: SSHConnectionPrompts())
+        model.enqueue([upload, download, copy, independent], profile: profile())
+        try await wait("An independent job was held behind an upload/download dependency") {
+            phase(model, independent.id) == .completed
+        }
+        try check(model.jobs.map(\.phase) == [.running, .queued, .queued, .completed],
+                  "A download read an uncommitted upload or a later upload bypassed its pending local writer")
+        await engine.finish(upload.id)
+        try await wait("The dependent download did not start after its source was committed") { await engine.isActive(download.id) }
+        try check(phase(model, copy.id) == .queued, "A file was uploaded before its download completed")
+        await engine.finish(download.id)
+        try await wait("The mixed dependent jobs did not finish") { model.jobs.allSatisfy { $0.phase == .completed } }
+        await model.shutdown()
+    }
+
     private static func verifySerialAndProgress() async throws {
         let clients = [M92QueueClient()], factory = M92QueueFactory(clients)
         let first = try request("burst"), second = try request("second")
         let engine = M92QueueEngine([first.id: .progressBurst])
-        let model = SFTPTransfersViewModel(factory: factory, engine: engine, prompts: SSHConnectionPrompts())
+        let model = SFTPTransfersViewModel(factory: factory, engine: engine, prompts: SSHConnectionPrompts(), maxConcurrentFiles: 1)
         try check(await factory.count() == 0, "A transfer connection was created before a file selection")
         var publications = 0
         let observation = model.$jobs.sink { jobs in if jobs.contains(where: { $0.progress != nil }) { publications += 1 } }
@@ -220,28 +468,103 @@ enum M92TransferQueueVerification {
         try check(await clients[0].isClosed(), "Finished transfer connection was not closed by its owner")
     }
 
+    private static func verifyFilePauseAndRecovery() async throws {
+        let fm = FileManager.default, local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data(repeating: 42, count: 2_097_333).write(to: local)
+        defer { try? fm.removeItem(at: local) }
+        var fixtures: [SFTPTransferCheckpoint] = []
+        for name in ["pause-and-continue", "same-connection", "cancel-offline", "unreachable"] {
+            let job = SFTPTransferRequest(direction: .upload, localURL: local, remotePath: try RemotePath("/captured/" + name))
+            fixtures.append(try await M92FileTransferVerification.uploadCheckpointFixture(for: job))
+        }
+        let selected = fixtures[0].request, sibling = fixtures[1].request, offline = fixtures[2].request
+        let queued = SFTPTransferRequest(direction: .upload, localURL: selected.localURL, remotePath: selected.remotePath)
+        let clients = [M92QueueClient(), M92QueueClient()], factory = M92QueueFactory(clients)
+        let engine = M92ResumableQueueEngine(checkpoints: fixtures)
+        let model = SFTPTransfersViewModel(factory: factory, engine: engine, prompts: SSHConnectionPrompts())
+        model.enqueue([selected, sibling, offline, queued], profile: profile())
+        try await wait("Running jobs did not publish a measured speed and known-size ETA") {
+            (model.jobs[0].bytesPerSecond ?? 0) > 0 && (model.jobs[0].remainingSeconds ?? 0) > 0
+        }
+        model.pause(id: selected.id)
+        try await wait("A file pause did not retain its confirmed prefix") {
+            model.jobs[0].phase == .paused && model.jobs[0].progress?.bytes == fixtures[0].confirmedBytes && model.jobs[0].bytesPerSecond == nil
+        }
+        try check(model.jobs[3].phase == .queued && model.jobs[1].phase == .running && !model.isPaused,
+                  "Pausing a file crossed a same-path dependency or stopped its sibling")
+        await engine.interrupt([sibling.id, offline.id])
+        try await wait("Interrupted siblings did not preserve checkpoints and retire their shared connection") {
+            model.jobs[1].phase == .interrupted && model.jobs[2].phase == .interrupted && !model.isActive
+        }
+        try check(await clients[0].isClosed(), "A disconnected client remained available for resumption")
+        model.resume(id: sibling.id)
+        try await wait("Resumed job did not reuse the selected checkpoint") { model.jobs[1].phase == .completed }
+        try check(await engine.resumed[sibling.id] == fixtures[1].confirmedBytes && model.jobs[0].phase == .paused && model.jobs[3].phase == .queued,
+                  "Per-file resume unwound the pause on another transfer or lost its offset")
+        model.cancel(id: selected.id)
+        try await wait("Cancelling a paused file did not release its registered partial") { model.jobs[0].phase == .cancelled }
+        try check(await engine.discarded == [selected.id] && model.jobs[0].failure?.residues.isEmpty == true,
+                  "Explicit cancellation failed to discard the remote partial using the live connection")
+        await model.cancelAndWait()
+        try check(await engine.discarded.contains(offline.id) && !model.hasUnfinished,
+                  "Closing a tab lost an interrupted file's cleanup or left the transfer unfinished")
+        await model.shutdown()
+
+        let unreachable = fixtures[3].request, offlineEngine = M92ResumableQueueEngine(checkpoints: [fixtures[3]])
+        let unavailableFactory = M92QueueFactory([M92QueueClient()])
+        let stalled = SFTPTransfersViewModel(factory: unavailableFactory, engine: offlineEngine, prompts: SSHConnectionPrompts())
+        stalled.enqueue([unreachable], profile: profile())
+        try await wait("Offline cleanup fixture never started") { await offlineEngine.started.contains(unreachable.id) }
+        await offlineEngine.interrupt([unreachable.id])
+        try await wait("Offline cleanup fixture did not suspend") { stalled.jobs[0].phase == .interrupted && !stalled.isActive }
+        stalled.resume(id: unreachable.id)
+        try await wait("Failed reauthentication dropped a previous checkpoint") {
+            let calls = await unavailableFactory.count()
+            return calls == 2 && stalled.jobs[0].phase == .interrupted && !stalled.isActive
+        }
+        stalled.cancel(id: unreachable.id)
+        try await wait("Offline cancellation failed to report the exact remote staging residue") {
+            stalled.jobs[0].phase == .cancelled && stalled.jobs[0].failure?.residues.count == 1
+        }
+        stalled.clearFinished()
+        try check(stalled.hasWarnings && stalled.jobs.count == 1, "Offline cleanup silently discarded its warning")
+        await stalled.shutdown()
+        print("PASS resumable queue: independent file pause, speed/ETA, confirmed offsets, reconnection, path ordering and partial cleanup")
+    }
+
     private static func verifyConflictDecisions() async throws {
         let selections = try (0..<3).map { try request("conflict-\($0)") }
         let engine = M92QueueEngine([selections[0].id: .conflict(false), selections[1].id: .conflict(true), selections[2].id: .conflict(true)])
         let model = SFTPTransfersViewModel(factory: M92QueueFactory([M92QueueClient()]), engine: engine, prompts: SSHConnectionPrompts())
         model.enqueue(selections, profile: profile())
-        try await wait("A transfer conflict did not request a decision") { model.conflict?.requestID == selections[0].id }
-        let first = model.conflict!
-        model.answerConflict(id: UUID(), decision: .skip)
-        model.answerConflict(id: first.id, decision: .replace)
-        try check(model.conflict?.id == first.id, "A stale or unavailable replacement answer was accepted")
-        model.answerConflict(id: first.id, decision: .rename("另存 😀.txt"))
-        try await wait("The next conflict did not have independent identity") { model.conflict?.requestID == selections[1].id }
-        model.answerConflict(id: first.id, decision: .replace)
-        try check(model.conflict?.requestID == selections[1].id, "An old conflict answer changed a later job")
-        model.answerConflict(id: model.conflict!.id, decision: .skip)
-        try await wait("The replaceable conflict did not reach the queue") { model.conflict?.requestID == selections[2].id }
-        model.answerConflict(id: model.conflict!.id, decision: .replace)
+        try await wait("Parallel conflicts did not reach one shared decision UI") {
+            let active = await engine.maximumConcurrent()
+            return active == 3 && model.conflict != nil
+        }
+        var answered = Set<UUID>(), previous = UUID()
+        for _ in selections {
+            try await wait("A waiting conflict was lost") {
+                guard let conflict = model.conflict else { return false }
+                return !answered.contains(conflict.requestID)
+            }
+            let conflict = model.conflict!
+            model.answerConflict(id: previous, decision: .skip)
+            try check(model.conflict?.id == conflict.id, "A stale answer crossed into a different job")
+            if conflict.requestID == selections[0].id {
+                model.answerConflict(id: conflict.id, decision: .replace)
+                try check(model.conflict?.id == conflict.id, "An unavailable replacement was accepted")
+                model.answerConflict(id: conflict.id, decision: .rename("另存 😀.txt"))
+            } else {
+                model.answerConflict(id: conflict.id, decision: conflict.requestID == selections[1].id ? .skip : .replace)
+            }
+            answered.insert(conflict.requestID)
+            previous = conflict.id
+        }
         try await wait("Conflict decisions did not finish the queue") { model.jobs.allSatisfy { $0.phase.isFinished } }
         let decisions = await engine.recordedDecisions()
         try check(model.jobs.map(\.phase) == [.completed, .skipped, .completed]
-                  && decisions == ["rename:另存 😀.txt", "skip", "replace"],
-                  "Skip, rename and replacement were not preserved as separate decisions")
+                  && Set(decisions) == ["rename:另存 😀.txt", "skip", "replace"],
+                  "Concurrent skip, rename and replacement decisions were delivered to the wrong files")
         await model.shutdown()
     }
 
@@ -249,7 +572,7 @@ enum M92TransferQueueVerification {
         let first = try request("cancel"), second = try request("after-cancel")
         let clients = [M92QueueClient(), M92QueueClient()], factory = M92QueueFactory(clients)
         let engine = M92QueueEngine([first.id: .cooperativeCancel])
-        let model = SFTPTransfersViewModel(factory: factory, engine: engine, prompts: SSHConnectionPrompts())
+        let model = SFTPTransfersViewModel(factory: factory, engine: engine, prompts: SSHConnectionPrompts(), maxConcurrentFiles: 1)
         model.enqueue([first, second], profile: profile())
         try await wait("The cooperative transfer did not start") { await engine.isActive(first.id) }
         model.cancel(id: first.id)
@@ -266,26 +589,28 @@ enum M92TransferQueueVerification {
         try check(calls == 2 && serial, "Resume authenticated before the old client retired")
         await model.shutdown()
 
-        let stalled = try request("stalled"), peer = M92QueueClient(), independent = M92QueueClient()
-        let stalledEngine = M92QueueEngine([stalled.id: .stalled])
+        let stalled = try request("stalled"), healthy = try request("healthy"), peer = M92QueueClient()
+        let stalledEngine = M92QueueEngine([stalled.id: .stalled, healthy.id: .gated(1)])
         let stalledModel = SFTPTransfersViewModel(factory: M92QueueFactory([peer]), engine: stalledEngine, prompts: SSHConnectionPrompts())
-        stalledModel.enqueue([stalled], profile: profile())
-        try await wait("The unresponsive transfer did not start") { await stalledEngine.isActive(stalled.id) }
+        stalledModel.enqueue([stalled, healthy], profile: profile())
+        try await wait("The slow-peer fixture did not fill both slots") { await stalledEngine.maximumConcurrent() == 2 }
         stalledModel.cancel(id: stalled.id)
-        try await Task.sleep(for: .milliseconds(150))
-        try check(!(await peer.isClosed()), "Cancellation bypassed the cooperative cleanup grace period")
+        try await Task.sleep(for: .milliseconds(3_200))
+        try check(!(await peer.isClosed()) && phase(stalledModel, healthy.id) == .running,
+                  "The cancellation deadline closed the connection under a healthy sibling")
+        await stalledEngine.finish(healthy.id)
         try await wait("An unresponsive peer was not retired after the cancellation deadline", seconds: 6) {
             phase(stalledModel, stalled.id) == .cancelled && !stalledModel.isActive
         }
-        let peerClosed = await peer.isClosed(), independentClosed = await independent.isClosed()
-        try check(peerClosed && !independentClosed, "Forced cancellation affected an unrelated file connection")
-        await independent.shutdown(); await stalledModel.shutdown()
+        try check(await peer.isClosed() && phase(stalledModel, healthy.id) == .completed,
+                  "The stalled job prevented its healthy sibling from committing")
+        await stalledModel.shutdown()
     }
 
     private static func verifyLateConnect() async throws {
         let clients = [M92QueueClient(), M92QueueClient()], factory = M92QueueFactory(clients)
         await factory.holdNext()
-        let model = SFTPTransfersViewModel(factory: factory, engine: M92QueueEngine(), prompts: SSHConnectionPrompts())
+        let model = SFTPTransfersViewModel(factory: factory, engine: M92QueueEngine(), prompts: SSHConnectionPrompts(), maxConcurrentFiles: 1)
         let first = try request("late"), next = try request("next")
         model.enqueue([first, next], profile: profile())
         try await wait("The late connection fixture did not park") { await factory.isHolding() }
@@ -306,7 +631,7 @@ enum M92TransferQueueVerification {
         let acknowledged = try request("acknowledged"), uncertain = try request("uncertain")
         let engine = M92QueueEngine([acknowledged.id: .acknowledgedAfterCancel, uncertain.id: .uncertain])
         let model = SFTPTransfersViewModel(factory: M92QueueFactory([M92QueueClient(), M92QueueClient()]),
-            engine: engine, prompts: SSHConnectionPrompts())
+            engine: engine, prompts: SSHConnectionPrompts(), maxConcurrentFiles: 1)
         model.enqueue([acknowledged, uncertain], profile: profile())
         try await wait("The commit acknowledgement fixture did not start") { await engine.isActive(acknowledged.id) }
         model.cancel(id: acknowledged.id)
@@ -327,14 +652,38 @@ enum M92TransferQueueVerification {
         await model.shutdown()
     }
 
+    private static func verifyConcurrentEnqueueDuringReconnect() async throws {
+        let requests = try (0..<3).map { try request("reconnect-\($0)") }
+        let selected = profile(), factory = M92QueueFactory([M92QueueClient(), M92QueueClient()])
+        let engine = M92QueueEngine([requests[0].id: .gated(1)])
+        let model = SFTPTransfersViewModel(factory: factory, engine: engine, prompts: SSHConnectionPrompts())
+        model.enqueue([requests[0]], profile: selected)
+        try await wait("The first transfer session never became ready") { await engine.isActive(requests[0].id) }
+        model.cancel(id: requests[0].id)
+        try await wait("The first authenticated connection was not retired") { !model.isActive && model.isPaused }
+        await factory.holdNext()
+        model.enqueue([requests[1]], profile: selected)
+        model.resume()
+        try await wait("Replacement authentication did not start") { await factory.isHolding() }
+        model.enqueue([requests[2]], profile: selected)
+        try check(phase(model, requests[2].id) == .queued, "Adding a file started a duplicate login during reconnect")
+        await factory.release()
+        try await wait("The replacement connection did not drain the new requests") {
+            phase(model, requests[1].id) == .completed && phase(model, requests[2].id) == .completed
+        }
+        try check(await factory.count() == 2, "A reconnect reused the old budget to open parallel logins")
+        await model.shutdown()
+    }
+
     private static func verifyDraining() async throws {
-        let first = try request("drain"), queued = try request("queued"), later = try request("later")
+        let first = try request("drain"), second = try request("second"), third = try request("third")
+        let queued = try request("queued"), later = try request("later")
         let clients = [M92QueueClient(), M92QueueClient()], factory = M92QueueFactory(clients)
-        let engine = M92QueueEngine([first.id: .drainGate])
+        let engine = M92QueueEngine([first.id: .drainGate, second.id: .gated(2), third.id: .gated(3)])
         let model = SFTPTransfersViewModel(factory: factory, engine: engine, prompts: SSHConnectionPrompts())
         let selectedProfile = profile()
-        model.enqueue([first, queued], profile: selectedProfile)
-        try await wait("The close-decision transfer did not start") { await engine.isActive(first.id) }
+        model.enqueue([first, second, third, queued], profile: selectedProfile)
+        try await wait("The close-decision transfers did not fill the slots") { await engine.maximumConcurrent() == 3 }
         let one = Task { await model.cancelAndWait() }
         let two = Task { await model.cancelAndWait() }
         try await wait("A close decision did not wait for owned cleanup") { await engine.isDraining() }
@@ -345,8 +694,10 @@ enum M92TransferQueueVerification {
                   "A file selection or resume bypassed the close-decision drain")
         await engine.releaseDrain()
         await one.value; await two.value
-        try check(model.acceptsNewJobs && model.hasWarnings && !model.hasUnfinished,
-                  "A completed drain lost warnings or permanently closed the queue")
+        try check(model.acceptsNewJobs && model.hasWarnings && model.jobs.allSatisfy { $0.phase == .cancelled },
+                  "A completed drain failed to cancel every active/queued file or lost its warnings")
+        try check(!(await engine.recorded()).contains { $0.id == queued.id },
+                  "A cancelled pending file started after the batch drain")
         try check(await clients[0].isClosed(), "A completed close-decision drain retained its old connection")
         model.enqueue([later], profile: selectedProfile)
         model.resume()
@@ -357,7 +708,7 @@ enum M92TransferQueueVerification {
 
     private static func verifyPromptCancellation() async throws {
         let prompts = SSHConnectionPrompts(), factory = M92QueueFactory([M92QueueClient(), M92QueueClient()], prompts: prompts)
-        let model = SFTPTransfersViewModel(factory: factory, engine: M92QueueEngine(), prompts: prompts)
+        let model = SFTPTransfersViewModel(factory: factory, engine: M92QueueEngine(), prompts: prompts, maxConcurrentFiles: 1)
         let first = try request("password-cancel"), next = try request("password-next")
         model.enqueue([first, next], profile: profile())
         try await wait("The transfer's independent password request was missing") { prompts.passwordRequest != nil }

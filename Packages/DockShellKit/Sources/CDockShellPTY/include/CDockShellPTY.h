@@ -59,6 +59,10 @@ int ds_pty_session_read_async(ds_pty_operation *operation, size_t capacity,
 /// Blocking on a condition variable, intended only for a dedicated worker thread.
 /// Returns byte count, zero at EOF, or -1 with errno. Exactly one active reader.
 ssize_t ds_pty_session_read(ds_pty_operation *operation, void *buffer, size_t capacity);
+/// Attempts to enqueue the entire write without waiting for ring space. Returns
+/// 1 on acceptance or 0 with no bytes accepted. Use the cancellable write below
+/// to wait for space or report a terminal error. Callers serialize both paths.
+int ds_pty_session_try_write(ds_pty_session *session, const void *buffer, size_t count);
 /// Enqueues every byte with bounded backpressure, or -1 with errno on cancellation.
 /// Callers serialize writes to define FIFO ordering between separate operations.
 int ds_pty_session_write(ds_pty_operation *operation, const void *buffer, size_t count);

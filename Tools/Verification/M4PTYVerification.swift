@@ -89,18 +89,22 @@ enum M4PTYVerification {
             try require(try await line(channel) == "SIZE 43 132 1\n", "PTY resize did not deliver SIGWINCH and the new size")
 
             try await channel.write(Data("b".utf8))
-            let clock = ContinuousClock()
-            let deadline = clock.now.advanced(by: .seconds(3))
-            var full = false
-            while clock.now < deadline {
-                if await channel.statistics().incomingBytes == 65_536 { full = true; break }
-                try await Task.sleep(for: .milliseconds(2))
+            func awaitFullRing(_ failure: String) async throws {
+                let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+                while ContinuousClock.now < deadline {
+                    if await channel.statistics().incomingBytes == 65_536 { return }
+                    try await Task.sleep(for: .milliseconds(2))
+                }
+                throw M4PTYFailure(description: failure)
             }
-            try require(full, "The real PTY did not fill its bounded receiving ring")
+            try await awaitFullRing("The real PTY did not fill its bounded receiving ring")
             try await Task.sleep(for: .milliseconds(40))
             try require(await channel.statistics().incomingBytes == 65_536, "Paused consumer changed the full receive ring")
+            try require(try await channel.read(maxBytes: 1) == Data([0]), "The first PTY payload byte changed")
+            // Releasing one byte of backpressure must restart input even without another read request.
+            try await awaitFullRing("Freeing space did not rearm the PTY input descriptor")
             let total = 4 * 1_024 * 1_024
-            var received = 0
+            var received = 1
             while received < total {
                 guard let data = try await channel.read(maxBytes: 7_777), !data.isEmpty, data.count <= 7_777 else {
                     throw M4PTYFailure(description: "PTY returned EOF or an invalid read length during binary output")

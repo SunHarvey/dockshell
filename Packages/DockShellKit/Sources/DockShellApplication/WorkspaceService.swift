@@ -47,7 +47,8 @@ public actor WorkspaceService {
             needsInitialPrivateKeyCleanup = false
         }
         await cleanCredentials()
-        return try await state()
+        let pending = try await repository.pendingCredentialCleanup()
+        return WorkspaceState(snapshot: snapshot, hasPendingCredentialCleanup: !pending.isEmpty)
     }
 
     public func save(_ draft: ServerDraft) async throws -> WorkspaceState {

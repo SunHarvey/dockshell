@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Darwin
 import DockShellApplication
 import DockShellDomain
@@ -163,6 +164,14 @@ enum M122CSVVerification {
         try await M11BatchCommandVerification.wait("CSV native preview button failed") { !model.showsCSVInput }
         model.existingGroupID = group.id
         try check(model.duplicateIDs.count == 1 && model.readyCount == 1 && !model.rows[2].isValidForImport, "Group duplicate or invalid-row preview failed")
+        var selectionUpdates = 0
+        let subscription = model.$rows.dropFirst().sink { _ in selectionUpdates += 1 }
+        model.setAllRowsSelected(false)
+        model.setAllRowsSelected(false)
+        try check(selectionUpdates == 1 && !model.rows.contains(where: \.selected), "Deselect all must publish one complete selection")
+        model.setAllRowsSelected(true)
+        try check(selectionUpdates == 2 && model.rows.allSatisfy { $0.selected == $0.issues.isEmpty }, "Select all must restore eligible rows together")
+        subscription.cancel()
         hosting.layoutSubtreeIfNeeded(); try await Task.sleep(for: .milliseconds(80))
         guard let nameField = views(hosting, type: NSTextField.self).first(where: { $0.isEditable && $0.stringValue == "existing" }),
               window.makeFirstResponder(nameField), let nameEditor = nameField.currentEditor() as? NSTextView else {

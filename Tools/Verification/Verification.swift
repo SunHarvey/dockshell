@@ -197,9 +197,12 @@ private enum DockShellVerification {
             return
         }
         if environment["DOCKSHELL_SFTP_TEST"] == "1" {
-            try M9SFTPPolicyVerification.run(helperURL: helperURL)
-            try await M9PipeVerification.run()
-            try await M9SFTPCodecVerification.run()
+            // Keep the large-file client's RSS measurement independent of the codec stress fixtures.
+            if environment["DOCKSHELL_SFTP_LARGE_TEST"] != "1" {
+                try M9SFTPPolicyVerification.run(helperURL: helperURL)
+                try await M9PipeVerification.run()
+                try await M9SFTPCodecVerification.run()
+            }
             try await M9SFTPIntegrationVerification.run(helperURL: helperURL)
             return
         }
@@ -268,6 +271,7 @@ private enum DockShellVerification {
             return
         }
 
+        try await ReleaseUpdateVerification.run()
         try await M4ValidationVerification.run()
         try await M2Verification.run()
         try await M3SettingsVerification.run()

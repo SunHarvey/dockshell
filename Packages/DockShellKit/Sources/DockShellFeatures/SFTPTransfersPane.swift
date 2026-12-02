@@ -72,7 +72,7 @@ public struct SFTPTransfersPane: View {
             .accessibilityLabel(l10n.string(.transferTitle))
             .accessibilityIdentifier("dockshell.sftp.transfers.disclosure")
             Spacer(minLength: 0)
-            if model.isPaused && model.hasUnfinished {
+            if model.isPaused && model.jobs.contains(where: { $0.phase == .queued }) {
                 Button(l10n.string(.transferResume)) { model.resume() }
                     .disabled(model.isActive)
                     .accessibilityIdentifier("dockshell.sftp.transfers.resume")
@@ -95,7 +95,18 @@ public struct SFTPTransfersPane: View {
                 Text(verbatim: jobName(job)).font(.system(size: 12, weight: .medium))
                     .lineLimit(1).truncationMode(.middle).help(jobName(job))
                 Spacer(minLength: 0)
-                if canCancel(job) {
+                if model.canPause(job) {
+                    Button { model.pause(id: job.id) } label: { Image(systemName: "pause.circle") }
+                        .buttonStyle(.borderless).help(l10n.string(.transferPauseFile))
+                        .accessibilityLabel(l10n.string(.transferPauseFile))
+                        .accessibilityIdentifier("dockshell.sftp.transfer.pause." + job.id.uuidString)
+                } else if job.phase == .paused || job.phase == .interrupted {
+                    Button { model.resume(id: job.id) } label: { Image(systemName: "play.circle") }
+                        .buttonStyle(.borderless).help(l10n.string(.transferResumeFile))
+                        .accessibilityLabel(l10n.string(.transferResumeFile))
+                        .accessibilityIdentifier("dockshell.sftp.transfer.continue." + job.id.uuidString)
+                }
+                if !job.phase.isFinished {
                     Button { model.cancel(id: job.id) } label: { Image(systemName: "xmark.circle") }
                         .buttonStyle(.borderless).help(l10n.string(.cancel)).accessibilityLabel(l10n.string(.cancel))
                         .disabled(job.phase == .cancelling)
@@ -106,10 +117,31 @@ public struct SFTPTransfersPane: View {
                 Text(verbatim: l10n.string(phaseKey(job)))
                 Spacer(minLength: 0)
                 if let value = job.progress {
-                    Text(verbatim: formattedBytes(value.bytes) + " / " + formattedBytes(value.totalBytes)).monospacedDigit()
+                    Text(verbatim: job.request.isDirectory ? formattedBytes(value.bytes)
+                         : formattedBytes(value.bytes) + " / " + formattedBytes(value.totalBytes)).monospacedDigit()
                 }
             }.font(.system(size: 10)).foregroundStyle(.secondary)
-            if let value = job.progress, job.phase == .running || job.phase == .cancelling {
+            if job.phase == .running, let rate = job.bytesPerSecond {
+                HStack(spacing: 5) {
+                    Text(verbatim: formattedBytes(rate) + "/s")
+                    if let remaining = job.remainingSeconds {
+                        let duration = Duration.seconds(min(remaining.rounded(.up), Double(Int32.max))).formatted(
+                            .units(allowed: [.days, .hours, .minutes, .seconds], width: .abbreviated, maximumUnitCount: 1)
+                            .locale(Locale(identifier: l10n.language)))
+                        Text(verbatim: "· " + l10n.string(.transferTimeRemaining) + " " + duration)
+                    }
+                }.font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            }
+            if let value = job.progress, let completed = value.completedFiles {
+                let count = l10n.string(.transferCompletedFiles) + " " + String(completed)
+                let skipped = value.skippedItems == 0 ? "" : " · " + l10n.string(.transferSkippedItems) + " " + String(value.skippedItems)
+                let active = job.phase == .running && value.activeFileCount > 1
+                    ? " · " + l10n.string(.transferActiveFiles) + " " + String(value.activeFileCount) : ""
+                Text(verbatim: count + active + skipped).font(.caption).foregroundStyle(.secondary)
+                if let file = value.currentFile {
+                    Text(verbatim: file).font(.caption).lineLimit(1).truncationMode(.middle).help(file)
+                }
+            } else if let value = job.progress, !job.phase.isFinished {
                 ProgressView(value: value.totalBytes == 0 ? (value.stage == .transferring ? 0 : 1)
                     : min(1, Double(value.bytes) / Double(value.totalBytes)))
                     .controlSize(.small)
@@ -123,9 +155,13 @@ public struct SFTPTransfersPane: View {
                     Text(verbatim: l10n.string(l10n.transferErrorKey(failure.reason)))
                         .font(.caption).foregroundStyle(.orange)
                 }
-                if let destination = failure.uncertainDestination {
+                if let folder = failure.partialDirectory {
+                    Text(verbatim: l10n.string(.transferPartialDirectory)).font(.caption).foregroundStyle(.secondary)
+                    locationText(folder)
+                }
+                if !failure.uncertainDestinations.isEmpty {
                     Text(verbatim: l10n.string(.transferUncertainHelp)).font(.caption).foregroundStyle(.orange)
-                    locationText(destination)
+                    ForEach(failure.uncertainDestinations, id: \.self) { location in locationText(location) }
                 }
                 if !failure.residues.isEmpty {
                     Text(verbatim: l10n.string(.transferResidueHelp)).font(.caption).foregroundStyle(.orange)
@@ -156,18 +192,14 @@ public struct SFTPTransfersPane: View {
         }
     }
 
-    private func canCancel(_ job: SFTPTransferJob) -> Bool {
-        switch job.phase {
-        case .queued, .connecting, .running, .waitingConflict, .cancelling: true
-        case .completed, .skipped, .cancelled, .failed: false
-        }
-    }
-
     private func phaseKey(_ job: SFTPTransferJob) -> L10nKey {
         switch job.phase {
         case .queued: return .transferQueued
         case .connecting: return .sshConnecting
         case .waitingConflict: return .transferWaitingConflict
+        case .pausing: return .transferPausing
+        case .paused: return .transferPaused
+        case .interrupted: return .transferInterrupted
         case .cancelling: return .transferCancelling
         case .completed: return .transferCompleted
         case .skipped: return .transferSkipped
@@ -182,9 +214,11 @@ public struct SFTPTransfersPane: View {
         }
     }
 
-    private func formattedBytes(_ bytes: UInt64) -> String {
+    private func formattedBytes(_ bytes: UInt64) -> String { formattedBytes(Double(bytes)) }
+
+    private func formattedBytes(_ bytes: Double) -> String {
         let units: [L10nKey] = [.sftpUnitBytes, .sftpUnitKiB, .sftpUnitMiB, .sftpUnitGiB, .sftpUnitTiB, .sftpUnitPiB, .sftpUnitEiB]
-        var value = Double(bytes), index = 0
+        var value = bytes, index = 0
         while value >= 1024, index < units.count - 1 { value /= 1024; index += 1 }
         return value.formatted(.number.precision(.fractionLength(0...(index == 0 ? 0 : 1)))
             .locale(Locale(identifier: l10n.language))) + " " + l10n.string(units[index])

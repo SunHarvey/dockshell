@@ -5,5 +5,5 @@ public enum SwiftTermBuildInfo {
     public static let tag: String? = nil
     public static let commit: String? = "464df5207fc2432e16c9a23abe538187196daf5f"
     public static let hasUncommittedChanges: Bool? = nil
-    public static let version = "1.19.0+dockshell.2"
+    public static let version = "1.19.0+dockshell.3"
 }

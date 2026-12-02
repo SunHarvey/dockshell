@@ -17,8 +17,8 @@ final class AppContainer {
          credentials: any CredentialStore, knownHostsURL: URL) {
         self.l10n = l10n
         workspace = WorkspaceViewModel(service: service, configurationReader: OpenSSHConfigurationReader(), csvReader: CSVServerReader())
-        settings = TerminalSettingsViewModel(service: settingsService)
         let logStorage = FileTerminalLogStorage()
+        settings = TerminalSettingsViewModel(service: settingsService, historyManager: logStorage)
         tabs = TerminalTabsViewModel(factory: OpenSSHTerminalSessionFactory(
             credentials: credentials, hostKeys: OpenSSHHostKeyStore(url: knownHostsURL),
             helperURL: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/dockshell-ssh-helper"),

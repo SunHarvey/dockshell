@@ -24,6 +24,7 @@ public struct SFTPBrowserPane: View {
     }
 
     public var body: some View {
+        let visibleEntries = model.visibleEntries
         VStack(spacing: 0) {
             header
             Divider()
@@ -31,12 +32,16 @@ public struct SFTPBrowserPane: View {
                 navigation
                 filterBar
                 if let transfers = model.transfers {
-                    SFTPTransferSelectionControls(browser: model, transfers: transfers, selection: $selection, l10n: l10n)
+                    let selectedCount = selection.isEmpty ? 0 : visibleEntries.lazy.filter {
+                        selection.contains($0.id) && $0.canTransfer
+                    }.count
+                    SFTPTransferSelectionControls(browser: model, transfers: transfers, selection: $selection,
+                        canDownloadSelection: selectedCount > 0 && selectedCount == selection.count, l10n: l10n)
                 }
                 if let error = model.error { errorBanner(error) }
-                directoryContent
+                directoryContent(visibleEntries)
                 Divider()
-                footer
+                footer(count: visibleEntries.count)
                 if let transfers = model.transfers { SFTPTransfersPane(model: transfers, l10n: l10n) }
             }
             .allowsHitTesting(prompts.hostRequest == nil && prompts.passwordRequest == nil)
@@ -60,6 +65,8 @@ public struct SFTPBrowserPane: View {
         .background(Color(nsColor: .controlBackgroundColor))
         .environment(\.locale, Locale(identifier: l10n.language))
         .accessibilityIdentifier("dockshell.sftp.browser")
+        .onAppear { model.setPanelVisible(true) }
+        .onDisappear { model.setPanelVisible(false) }
         .onAppear(perform: synchronizePathIfAppropriate)
         .onChange(of: model.currentPath) { _, _ in
             selection = []
@@ -184,9 +191,9 @@ public struct SFTPBrowserPane: View {
         .accessibilityIdentifier("dockshell.sftp.error")
     }
 
-    private var directoryContent: some View {
+    private func directoryContent(_ visibleEntries: [SFTPBrowserEntry]) -> some View {
         GeometryReader { geometry in
-            directoryTable(showModified: geometry.size.width >= 480)
+            directoryTable(visibleEntries, showModified: geometry.size.width >= 480)
                 .overlay {
                     if model.entries.isEmpty {
                         if model.phase == .connecting || model.isLoading {
@@ -201,7 +208,7 @@ public struct SFTPBrowserPane: View {
                         } else if model.error == nil {
                             statusContent(.sftpEmpty, symbol: "folder")
                         }
-                    } else if model.visibleEntries.isEmpty {
+                    } else if visibleEntries.isEmpty {
                         statusContent(.sftpNoMatches, symbol: "magnifyingglass")
                     }
                 }
@@ -210,10 +217,10 @@ public struct SFTPBrowserPane: View {
     }
 
     @ViewBuilder
-    private func directoryTable(showModified: Bool) -> some View {
+    private func directoryTable(_ entries: [SFTPBrowserEntry], showModified: Bool) -> some View {
         Group {
             if showModified {
-                Table(model.visibleEntries, selection: $selection) {
+                Table(entries, selection: $selection) {
                     TableColumn(l10n.string(.fieldName)) { entry in nameCell(entry) }.width(min: 120, ideal: 220)
                     TableColumn(l10n.string(.sftpSize)) { entry in sizeCell(entry) }.width(min: 65, ideal: 78, max: 96)
                     TableColumn(l10n.string(.sftpModified)) { entry in
@@ -221,7 +228,7 @@ public struct SFTPBrowserPane: View {
                     }.width(min: 110, ideal: 126, max: 145)
                 }
             } else {
-                Table(model.visibleEntries, selection: $selection) {
+                Table(entries, selection: $selection) {
                     TableColumn(l10n.string(.fieldName)) { entry in nameCell(entry) }.width(min: 130, ideal: 220)
                     TableColumn(l10n.string(.sftpSize)) { entry in sizeCell(entry) }.width(min: 65, ideal: 78, max: 96)
                 }
@@ -306,9 +313,9 @@ public struct SFTPBrowserPane: View {
         }.padding(20).allowsHitTesting(false)
     }
 
-    private var footer: some View {
+    private func footer(count: Int) -> some View {
         HStack(spacing: 8) {
-            Text(verbatim: l10n.string(.sftpItems) + ": " + String(model.visibleEntries.count)).monospacedDigit()
+            Text(verbatim: l10n.string(.sftpItems) + ": " + String(count)).monospacedDigit()
             Spacer(minLength: 0)
             Text(verbatim: l10n.string(.sftpBrowseHelp)).lineLimit(1)
         }

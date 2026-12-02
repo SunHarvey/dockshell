@@ -118,16 +118,17 @@ public actor PrivateKeyBookmarks: PrivateKeyFileAccess {
     public func removeUnusedImportedKeys(referencedBy bookmarks: [Data]) async throws {
         guard let directory = try openManagedDirectory(create: false) else { return }
         defer { Darwin.close(directory.descriptor) }
+        let names: [String]
+        do { names = try FileManager.default.contentsOfDirectory(atPath: directory.url.path).filter(Self.isImportedName) }
+        catch { throw DockShellError.privateKeyUnavailable }
+        guard !names.isEmpty else { return }
         var referenced = Set<String>()
-        for bookmark in bookmarks {
+        for bookmark in Set(bookmarks) {
             try Task.checkCancellation()
             guard let url = try? resolveForMaintenance(bookmark) else { return }
             if isInside(url, directory: directory.url) { referenced.insert(url.lastPathComponent) }
         }
-        let names: [String]
-        do { names = try FileManager.default.contentsOfDirectory(atPath: directory.url.path) }
-        catch { throw DockShellError.privateKeyUnavailable }
-        for name in names where Self.isImportedName(name) && !referenced.contains(name) {
+        for name in names where !referenced.contains(name) {
             try Task.checkCancellation()
             try removeSafeFile(named: name, from: directory)
         }

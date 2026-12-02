@@ -5,6 +5,7 @@ import Foundation
 public struct BoundedUTF8Tail {
     public let capacity: Int
     private var storage: [UInt8]
+    private var smallLinesSinceGrowth = 0
     private var head = 0
     public private(set) var count = 0
     public private(set) var removedBytes: UInt64 = 0
@@ -31,6 +32,15 @@ public struct BoundedUTF8Tail {
     }
 
     public mutating func clear() {
+        // Reuse the allocation across consecutive long lines. Return it after a
+        // short run of ordinary lines instead of keeping megabytes in every tab.
+        if storage.count > 65_536 {
+            smallLinesSinceGrowth = count <= 4_096 ? smallLinesSinceGrowth + 1 : 0
+            if smallLinesSinceGrowth >= 4 {
+                storage = [UInt8](repeating: 0, count: 4_096)
+                smallLinesSinceGrowth = 0
+            }
+        }
         head = 0; count = 0; removedBytes = 0
     }
 

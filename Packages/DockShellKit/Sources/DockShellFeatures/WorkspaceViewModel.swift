@@ -12,13 +12,24 @@ enum WorkspaceCommand { case newServer, connectSelected, importServers, importCS
 /// Main-actor presentation state; persistence and credentials stay behind the service actor.
 @MainActor
 public final class WorkspaceViewModel: ObservableObject {
-    @Published public var searchText = ""
+    @Published public var searchText = "" {
+        didSet { if searchText != oldValue { cachedFilteredProfiles = nil } }
+    }
     @Published public var scope: ServerScope = .all {
-        didSet { if scope != oldValue { selectedProfileID = nil } }
+        didSet {
+            if scope != oldValue {
+                cachedFilteredProfiles = nil
+                selectedProfileID = nil
+            }
+        }
     }
     @Published public var selectedProfileID: UUID?
-    @Published public private(set) var profiles: [ServerProfile] = []
-    @Published public private(set) var groups: [ServerGroup] = []
+    @Published public private(set) var profiles: [ServerProfile] = [] {
+        didSet { cachedFilteredProfiles = nil; catalogRevision &+= 1 }
+    }
+    @Published public private(set) var groups: [ServerGroup] = [] {
+        didSet { cachedFilteredProfiles = nil; catalogRevision &+= 1 }
+    }
     @Published public private(set) var isLoading = false
     @Published public private(set) var isMutating = false
     @Published public private(set) var loadError: DockShellError?
@@ -27,6 +38,8 @@ public final class WorkspaceViewModel: ObservableObject {
     /// Window-owned UI requests keep menu-bar shortcuts independent of popup lifetimes.
     let commandRequests = PassthroughSubject<WorkspaceCommand, Never>()
     private let service: WorkspaceService
+    private(set) var catalogRevision: UInt64 = 0
+    private var cachedFilteredProfiles: [ServerProfile]?
     let configurationReader: (any SSHConfigurationReading)?
     let csvReader: (any ServerCSVReading)?
 
@@ -54,7 +67,10 @@ public final class WorkspaceViewModel: ObservableObject {
         return receipt
     }
 
-    public var selectedProfile: ServerProfile? { profiles.first { $0.id == selectedProfileID } }
+    public var selectedProfile: ServerProfile? {
+        guard let selectedProfileID else { return nil }
+        return profiles.first { $0.id == selectedProfileID }
+    }
     public var hasLoadError: Bool { loadError != nil }
     public var isSearching: Bool { !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     public var isFiltering: Bool { isSearching || scope != .all }
@@ -65,19 +81,24 @@ public final class WorkspaceViewModel: ObservableObject {
     }
 
     public var filteredProfiles: [ServerProfile] {
+        if let cachedFilteredProfiles { return cachedFilteredProfiles }
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return profiles.filter { profile in
-            let matchesGroup: Bool
+        if scope == .all && query.isEmpty { return profiles }
+        let matchingGroups: Set<UUID> = query.isEmpty ? [] : Set(
+            groups.lazy.filter { $0.name.localizedStandardContains(query) }.map(\.id)
+        )
+        let filtered = profiles.filter { profile in
             switch scope {
-            case .all: matchesGroup = true
-            case .ungrouped: matchesGroup = profile.groupID == nil
-            case .group(let id): matchesGroup = profile.groupID == id
+            case .ungrouped where profile.groupID != nil: return false
+            case .group(let id) where profile.groupID != id: return false
+            default: break
             }
-            let groupName = groups.first { $0.id == profile.groupID }?.name ?? ""
-            return matchesGroup && (query.isEmpty || profile.name.localizedStandardContains(query)
-                || profile.host.localizedStandardContains(query) || profile.username.localizedStandardContains(query)
-                || groupName.localizedStandardContains(query))
+            return query.isEmpty || profile.groupID.map(matchingGroups.contains) == true
+                || profile.name.localizedStandardContains(query) || profile.host.localizedStandardContains(query)
+                || profile.username.localizedStandardContains(query)
         }
+        cachedFilteredProfiles = filtered
+        return filtered
     }
 
     public func load() async {

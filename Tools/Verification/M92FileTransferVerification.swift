@@ -10,6 +10,19 @@ private struct M92TransferTestFailure: Error, CustomStringConvertible { let desc
 /// Real transfer logic and real disposable local files, with a deterministic
 /// remote filesystem. No personal server, credentials, or application data.
 enum M92FileTransferVerification {
+    static func uploadCheckpointFixture(for request: SFTPTransferRequest) async throws -> SFTPTransferCheckpoint {
+        let token = SFTPTransferCancellation()
+        do {
+            _ = try await engine.performResumable(request, checkpoint: nil, client: M92TransferPeer(), cancellation: token,
+                progress: { value in if value.bytes > 0 { await token.requestPause() } })
+        } catch let interrupted as SFTPTransferSuspended {
+            try check(interrupted.checkpoint.confirmedBytes > 0 && interrupted.checkpoint.location != nil,
+                      "The queue fixture did not acquire an owned partial upload")
+            return interrupted.checkpoint
+        }
+        throw M92TransferTestFailure(description: "The queue fixture upload completed before its pause")
+    }
+
     static func run() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("DockShell-M92-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -19,13 +32,19 @@ enum M92FileTransferVerification {
         try await cancellation(root)
         try await failures(root)
         try await localSafety(root)
-        print("PASS M9.2 transfer engine: bounded binary/empty roundtrip, short reads, raw names and acknowledged progress")
+        try await localResumeSafety(root)
+        try await uploadResumeSafety(root)
+        print("PASS M9.2 transfer engine: rolling upload and download windows, bounded IO, short reads, binary integrity and acknowledged progress")
         print("PASS transfer naming: automatic upload replacement, numbered downloads, no-clobber races and no leftover temporary files")
         print("PASS M9.2 local files: regular sources, symlink/FIFO rejection, changed sources and no-clobber destination races")
     }
 
     private static var engine: SFTPFileTransferEngine { SFTPFileTransferEngine(localFiles: SystemSFTPTransferLocalFiles()) }
-    private static func bytes() -> Data { Data((0..<1_048_576).map { UInt8(truncatingIfNeeded: $0 &* 31) }) }
+    private static func bytes() -> Data {
+        // Two full windows and a partial final chunk, with offset-dependent contents.
+        let count = 2 * SFTPTransferLimits.requestsPerFile * 32_768 + 173
+        return Data((0..<count).map { UInt8(truncatingIfNeeded: $0 &* 31 + ($0 >> 15)) })
+    }
     private static func check(_ condition: Bool, _ message: String) throws {
         guard condition else { throw M92TransferTestFailure(description: message) }
     }
@@ -44,17 +63,23 @@ enum M92FileTransferVerification {
         let body = bytes(), source = root.appendingPathComponent("source.bin"), destination = root.appendingPathComponent("download.bin")
         try body.write(to: source)
         let path = try RemotePath(bytes: Data("/remote/中文-".utf8) + Data([0xff, 0x61]))
-        let peer = M92TransferPeer(), progress = M92Progress()
+        let uploadWindow = M92WindowProbe(), downloadWindow = M92WindowProbe()
+        let peer = M92TransferPeer(readWindow: downloadWindow, writeWindow: uploadWindow)
+        let uploadProgress = M92Progress(), downloadProgress = M92Progress()
         _ = try await perform(SFTPTransferRequest(direction: .upload, localURL: source, remotePath: path), peer: peer,
-                              progress: { await progress.record($0) })
+                              progress: { await uploadProgress.record($0) })
         try check(await peer.data(path) == body, "Upload changed the exact binary data")
-        _ = try await perform(SFTPTransferRequest(direction: .download, localURL: destination, remotePath: path), peer: peer)
+        try check(await uploadWindow.refilledWhileFirstPending, "Upload waited for the slowest chunk before refilling its window")
+        _ = try await perform(SFTPTransferRequest(direction: .download, localURL: destination, remotePath: path), peer: peer,
+                              progress: { await downloadProgress.record($0) })
         let received = try Data(contentsOf: destination)
         try check(received.count == body.count && hash(received) == hash(body), "Short-read download changed the binary file")
-        try check(await progress.valid(total: UInt64(body.count)), "Upload progress was not acknowledged and monotonic")
+        try check(await downloadWindow.refilledWhileFirstPending, "Download waited for the slowest chunk before refilling its window")
+        try check(await uploadProgress.valid(total: UInt64(body.count)), "Upload progress was not acknowledged and monotonic")
+        try check(await downloadProgress.valid(total: UInt64(body.count)), "Download progress was not acknowledged and monotonic")
         let stats = await peer.statistics()
-        try check(stats.maximumRead <= 32_768 && stats.maximumWrite <= 32_768 && stats.peak <= 4,
-                  "Transfer IO exceeded its four bounded chunks")
+        try check(stats.maximumRead <= 32_768 && stats.maximumWrite <= 32_768 && stats.peak == SFTPTransferLimits.requestsPerFile,
+                  "Transfer IO did not stay within the negotiated chunk size and fill the configured request window")
         try check(await peer.temporaryNames().isEmpty, "Successful upload retained a temporary remote file")
         let zero = root.appendingPathComponent("empty-source"), zeroOut = root.appendingPathComponent("empty-download")
         try Data().write(to: zero)
@@ -140,6 +165,9 @@ enum M92FileTransferVerification {
                     progress: { event in if event.stage == .transferring && event.bytes > 0 { await token.requestCancellation() } },
                     decision: { _ in .replace })
             }
+            let initialWindow = UInt64(SFTPTransferLimits.requestsPerFile) * 32_768
+            try check(await peer.furthestRequestOffset < initialWindow,
+                      "Cancellation at the first acknowledgement admitted a new range outside the initial window")
             if direction == .upload { try check(await peer.data(path) == old, "Cancel changed the final remote target") }
             else {
                 try check(try Data(contentsOf: local) == old, "Cancel changed the final local target")
@@ -202,6 +230,57 @@ enum M92FileTransferVerification {
         }
         try check(try Data(contentsOf: download) == old, "A changed remote source replaced the local target")
         try noLocalTemporary(root)
+    }
+
+    private static func localResumeSafety(_ root: URL) async throws {
+        let files = SystemSFTPTransferLocalFiles()
+        let marker = Data([0x8a, 0xf3, 0x5e])
+        // Sparse writes exercise offsets past 4 GiB without consuming gigabytes of disk.
+        let offset: UInt64 = (1 << 32) + 43
+        let prefix = offset + UInt64(marker.count)
+        let final = root.appendingPathComponent("resume-large")
+        let stage = try await files.prepareDestination(final)
+        try await stage.write(marker, offset: offset)
+        try await stage.write(Data([0xde, 0xad]), offset: prefix + 512)
+        try check(try await stage.readForResume(offset: offset, maximumBytes: marker.count) == marker,
+                  "Witness read wrapped its 64-bit file offset")
+        let snapshot = try await stage.suspend(at: prefix)
+        let temporary = await stage.temporaryURL()
+        let size = try FileManager.default.attributesOfItem(atPath: temporary.path)[.size] as? NSNumber
+        try check(snapshot.size == prefix && size?.uint64Value == prefix,
+                  "Pausing a sparse file retained an unconfirmed tail")
+        try await stage.validateResume(at: prefix, expected: snapshot)
+        try await stage.write(Data([0x71]), offset: prefix)
+        try await stage.commit(replacing: nil)
+        try check(await stage.discard(), "Resumed download left staging data")
+        let source = try await files.openSource(final)
+        do {
+            try await source.seek(to: offset)
+            try check(try await source.read(maxBytes: 4) == marker + Data([0x71]),
+                      "Reopening the staged prefix or seeking the source lost the 64-bit offset")
+        } catch { await source.close(); throw error }
+        await source.close()
+
+        let substituted = try await files.prepareDestination(root.appendingPathComponent("resume-replaced"))
+        try await substituted.write(marker, offset: 0)
+        let identity = try await substituted.suspend(at: UInt64(marker.count))
+        let name = await substituted.temporaryURL()
+        try FileManager.default.removeItem(at: name)
+        try FileManager.default.createSymbolicLink(at: name, withDestinationURL: final)
+        do {
+            try await substituted.validateResume(at: UInt64(marker.count), expected: identity)
+            throw M92TransferTestFailure(description: "A replaced paused stage was reopened for writing")
+        } catch SFTPTransferError.destinationChanged {}
+        try check(!(await substituted.discard()) && (try FileManager.default.destinationOfSymbolicLink(atPath: name.path)) == final.path,
+                  "Discarding a replaced paused stage removed a foreign file")
+        try FileManager.default.removeItem(at: name)
+
+        let cancelled = try await files.prepareDestination(root.appendingPathComponent("resume-cancelled"))
+        let cancelledTemp = await cancelled.temporaryURL()
+        _ = try await cancelled.suspend(at: 0)
+        try check(await cancelled.discard() && !FileManager.default.fileExists(atPath: cancelledTemp.path),
+                  "Discarding a paused task retained the owned staging file")
+        print("PASS SFTP local resume: 64-bit seek and truncation, verified staging reopen, paused cancellation and symlink substitution")
     }
 
     private static func localSafety(_ root: URL) async throws {
@@ -330,27 +409,81 @@ private actor M92Progress {
     }
 }
 
+/// Hold offset zero until a second window of ranges and the final tail are issued.
+private actor M92WindowProbe {
+    private let chunkSize: UInt64 = 32_768
+    private var first: CheckedContinuation<Void, Never>?
+    private var others: [CheckedContinuation<Void, Never>] = []
+    private var watchdog: Task<Void, Never>?
+    private var filled = false
+    private var released = false
+    private(set) var refilledWhileFirstPending = false
+
+    func observe(offset: UInt64) async {
+        guard !released, offset.isMultiple(of: chunkSize) else { return }
+        let windowBytes = UInt64(SFTPTransferLimits.requestsPerFile) * chunkSize
+        if offset >= windowBytes {
+            if offset >= 2 * windowBytes {
+                refilledWhileFirstPending = filled && first != nil
+                release()
+            }
+            return
+        }
+        if watchdog == nil {
+            // Even a fixed-batch implementation can terminate and report the failed assertion.
+            watchdog = Task {
+                do { try await Task.sleep(for: .seconds(8)) } catch { return }
+                release()
+            }
+        }
+        await withCheckedContinuation { continuation in
+            if offset == 0 { first = continuation } else { others.append(continuation) }
+            if first != nil && others.count == SFTPTransferLimits.requestsPerFile - 1 {
+                filled = true
+                others.forEach { $0.resume() }
+                others.removeAll()
+            }
+        }
+    }
+
+    private func release() {
+        released = true
+        watchdog?.cancel()
+        watchdog = nil
+        first?.resume()
+        first = nil
+        others.forEach { $0.resume() }
+        others.removeAll()
+    }
+}
+
 private actor M92TransferPeer: SFTPClient {
     let capabilities: SFTPCapabilities
     private let sessionID = UUID(), lostCommit: Bool, changedAfterRead: Bool, lostOpen: Bool
+    private let readWindow: M92WindowProbe?, writeWindow: M92WindowProbe?
     private var files: [Data: Data] = [:], handles: [Data: Data] = [:]
     private var reads = 0, active = 0, peak = 0, maximumRead = 0, maximumWrite = 0
+    private(set) var furthestRequestOffset: UInt64 = 0
     private var didRemoveFinal = false
     private var closed = false
-    init(atomic: Bool = true, lostCommit: Bool = false, changedAfterRead: Bool = false, lostOpen: Bool = false) {
+    init(atomic: Bool = true, lostCommit: Bool = false, changedAfterRead: Bool = false, lostOpen: Bool = false,
+         readWindow: M92WindowProbe? = nil, writeWindow: M92WindowProbe? = nil) {
         capabilities = SFTPCapabilities(supportsAtomicRename: atomic)
         self.lostCommit = lostCommit; self.changedAfterRead = changedAfterRead; self.lostOpen = lostOpen
+        self.readWindow = readWindow; self.writeWindow = writeWindow
     }
     func put(_ path: RemotePath, data: Data) { files[path.bytes] = data }
     func data(_ path: RemotePath) -> Data? { files[path.bytes] }
     func statistics() -> (maximumRead: Int, maximumWrite: Int, peak: Int) { (maximumRead, maximumWrite, peak) }
     func removedFinal() -> Bool { didRemoveFinal }
     func temporaryNames() -> [Data] { files.keys.filter { String(decoding: $0, as: UTF8.self).contains(".dockshell-upload-") } }
+    private var modifiedTimes: [Data: UInt32] = [:]
+    func touch(_ path: RemotePath) { modifiedTimes[path.bytes] = 1_700_000_001 }
     private func attrs(_ path: Data) throws -> SFTPFileAttributes {
         guard !closed else { throw SFTPError.connectionClosed }
         guard let data = files[path] else { throw SFTPError.status(2) }
         return SFTPFileAttributes(size: UInt64(data.count) + (changedAfterRead && reads > 0 ? 1 : 0), userID: 501, groupID: 20,
-            permissions: 0o100600, accessTime: reads > 0 ? 1_700_000_001 : 1_700_000_000, modificationTime: 1_700_000_000)
+            permissions: 0o100600, accessTime: reads > 0 ? 1_700_000_001 : 1_700_000_000, modificationTime: modifiedTimes[path] ?? 1_700_000_000)
     }
     func attributes(of path: RemotePath, followSymbolicLinks: Bool) async throws -> SFTPFileAttributes { try attrs(path.bytes) }
     func attributes(of handle: SFTPHandle) async throws -> SFTPFileAttributes { try attrs(try scoped(handle)) }
@@ -369,7 +502,9 @@ private actor M92TransferPeer: SFTPClient {
     }
     func read(_ handle: SFTPHandle, offset: UInt64, maximumBytes: Int) async throws -> Data? {
         let path = try scoped(handle); maximumRead = max(maximumRead, maximumBytes)
+        furthestRequestOffset = max(furthestRequestOffset, offset)
         active += 1; peak = max(peak, active); defer { active -= 1 }
+        await readWindow?.observe(offset: offset)
         await Task.yield()
         reads += 1
         let bytes = files[path]!
@@ -379,7 +514,9 @@ private actor M92TransferPeer: SFTPClient {
     }
     func write(_ handle: SFTPHandle, offset: UInt64, data: Data) async throws {
         let path = try scoped(handle); maximumWrite = max(maximumWrite, data.count)
+        furthestRequestOffset = max(furthestRequestOffset, offset)
         active += 1; peak = max(peak, active); defer { active -= 1 }
+        await writeWindow?.observe(offset: offset)
         await Task.yield()
         var bytes = files[path]!
         let end = Int(offset) + data.count
@@ -405,4 +542,94 @@ private actor M92TransferPeer: SFTPClient {
     func createDirectory(_ path: RemotePath, permissions: UInt32) async throws { throw SFTPError.unsupportedOperation }
     func removeDirectory(_ path: RemotePath) async throws { throw SFTPError.unsupportedOperation }
     func shutdown() async { closed = true; handles.removeAll() }
+}
+
+private extension M92FileTransferVerification {
+    static func uploadResumeSafety(_ root: URL) async throws {
+        let source = root.appendingPathComponent("resume-upload-source")
+        let body = bytes()
+        try body.write(to: source)
+        let path = try RemotePath("/remote/resume-upload-final")
+        let old = Data("previous destination".utf8)
+        let request = SFTPTransferRequest(direction: .upload, localURL: source, remotePath: path)
+
+        // Exercise both an ordinary edit (mtime changed outside a sample) and a
+        // same-size, same-mtime substitution which changes a content witness.
+        for changeTimestamp in [false, true] {
+            let peer = M92TransferPeer()
+            await peer.put(path, data: old)
+            let token = SFTPTransferCancellation()
+            let saved: SFTPTransferCheckpoint
+            do {
+                _ = try await engine.performResumable(request, checkpoint: nil, client: peer, cancellation: token) { event in
+                    if event.bytes > 0 { await token.requestPause() }
+                }
+                throw M92TransferTestFailure(description: "Pause did not preserve the upload")
+            } catch let suspension as SFTPTransferSuspended { saved = suspension.checkpoint }
+            guard case .remote(let stage) = saved.location, var changed = await peer.data(stage),
+                  changed.count > 8192, saved.confirmedBytes > 8192 else {
+                throw M92TransferTestFailure(description: "Upload checkpoint did not capture an acknowledged prefix")
+            }
+            try check(await engine.discard(saved, client: nil) == [.remote(stage)],
+                      "Offline discard concealed the remote residue")
+            let offline = M92TransferPeer()
+            await offline.shutdown()
+            do {
+                _ = try await engine.performResumable(request, checkpoint: saved, client: offline,
+                                                       cancellation: SFTPTransferCancellation()) { _ in }
+                throw M92TransferTestFailure(description: "Resume validation accepted a disconnected client")
+            } catch let suspension as SFTPTransferSuspended {
+                try check(suspension.disconnected && suspension.checkpoint.location == .remote(stage)
+                          && suspension.checkpoint.confirmedBytes == saved.confirmedBytes,
+                          "Interrupted validation lost the previous checkpoint")
+            }
+            changed[changeTimestamp ? 8192 : 0] ^= 0xff
+            await peer.put(stage, data: changed)
+            if changeTimestamp { await peer.touch(stage) }
+            let problem = try await failure(.destinationChanged) {
+                _ = try await engine.performResumable(request, checkpoint: saved, client: peer,
+                                                       cancellation: SFTPTransferCancellation()) { _ in }
+            }
+            let remaining = await peer.data(stage), final = await peer.data(path)
+            try check(problem?.residues == [.remote(stage)] && remaining == changed && final == old,
+                      "A substituted upload stage was silently removed, overwritten, or renamed")
+            try check(await engine.discard(saved, client: peer) == [.remote(stage)],
+                      "Discard removed a substituted upload stage")
+        }
+
+        let early = M92TransferPeer()
+        let pause = SFTPTransferCancellation()
+        do {
+            _ = try await engine.performResumable(request, checkpoint: nil, client: early, cancellation: pause) { event in
+                if event.bytes == 0 { await pause.requestPause() }
+            }
+            throw M92TransferTestFailure(description: "Early pause unexpectedly completed")
+        } catch let suspension as SFTPTransferSuspended {
+            let temporary = await early.temporaryNames()
+            try check(suspension.checkpoint.location == nil && suspension.checkpoint.confirmedBytes == 0 && temporary.isEmpty,
+                      "Early pause retained an unnecessary empty stage")
+        }
+
+        let lostFirstWrite = M92TransferPeer()
+        await lostFirstWrite.put(path, data: old)
+        let unidentified = try await failure(.destinationChanged) {
+            _ = try await engine.performResumable(request, checkpoint: nil, client: lostFirstWrite,
+                                                   cancellation: SFTPTransferCancellation()) { event in
+                if event.stage == .transferring && event.bytes == 0 { await lostFirstWrite.shutdown() }
+            }
+        }
+        let firstTemps = await lostFirstWrite.temporaryNames()
+        try check(unidentified?.residues.count == 1 && firstTemps.count == 1,
+                  "Lost first acknowledgement reused or concealed an unidentified stage")
+
+        let lostRename = M92TransferPeer(lostCommit: true)
+        let uncertain = try await failure(.commitUncertain) {
+            _ = try await engine.performResumable(request, checkpoint: nil, client: lostRename,
+                                                   cancellation: SFTPTransferCancellation()) { _ in }
+        }
+        let final = await lostRename.data(path)
+        try check(uncertain?.uncertainDestination == .remote(path) && final == body,
+                  "Unacknowledged upload rename was retried instead of reported as uncertain")
+        print("PASS upload resume guards: verified staging, safe offline discard, interrupted validation, zero-prefix loss and ambiguous rename")
+    }
 }

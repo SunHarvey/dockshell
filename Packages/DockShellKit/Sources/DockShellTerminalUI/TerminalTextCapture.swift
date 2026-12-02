@@ -10,12 +10,15 @@ final class TerminalTextCapture {
     private var prefix: BoundedUTF8Tail
     private var nextRow: Int?
     private var alternate = false
-    private var enabled = true
+    private(set) var enabled = true
     private var omitCurrentLine = false
-    private var lastNormalLine = Data()
+    // SwiftTerm retains the normal buffer when activating the alternate screen.
+    // Keep its cursor row, and translate it only at the screen-switch boundary.
+    private var normalCursorLine: BufferLine?
+    private var cachedBufferLength = 0
     private var restoredPrefix = Data()
     private var carriedRemovedBytes: UInt64 = 0
-    private var omitRestoredLineAfterResume = false
+    private var inspectRestoredLine = false
     private var emitted: [TerminalLogEvent] = []
     private(set) var discontinuities = 0
 
@@ -39,11 +42,11 @@ final class TerminalTextCapture {
     func linefeed(_ terminal: Terminal) { drain(terminal, isLinefeed: true) }
     func scrolled(_ terminal: Terminal) { drain(terminal, isLinefeed: false) }
     func didFeed(_ terminal: Terminal) {
-        drain(terminal, isLinefeed: false)
-        if !alternate { lastNormalLine = visibleCursorLine(terminal) }
+        if let cursor = drain(terminal, isLinefeed: false) { normalCursorLine = terminal.getScrollInvariantLine(row: cursor) }
     }
 
     func bufferActivated(_ terminal: Terminal, at: Date) {
+        guard enabled else { return }
         let nowAlternate = terminal.isCurrentBufferAlternate
         guard nowAlternate != alternate else {
             // RIS may replace the normal buffer without entering alternate screen.
@@ -51,20 +54,33 @@ final class TerminalTextCapture {
             restoredPrefix.removeAll(); carriedRemovedBytes = 0
             return
         }
-        if nowAlternate && enabled && !omitCurrentLine {
-            var pending = prefix
-            pending.append(lastNormalLine)
-            if pending.removedBytes + carriedRemovedBytes > 0 { emitted.append(.truncatedLongLine) }
-            if pending.count > 0 { emitted.append(.text(pending.data() + Data([10]))) }
+        if nowAlternate {
+            let visible = omitCurrentLine ? Data() : text(of: normalCursorLine, in: terminal)
+            if !omitCurrentLine {
+                var pending = prefix
+                pending.append(visible.starts(with: restoredPrefix) ? visible.dropFirst(restoredPrefix.count) : visible)
+                if pending.removedBytes + carriedRemovedBytes > 0 { emitted.append(.truncatedLongLine) }
+                if pending.count > 0 { emitted.append(.text(pending.data() + Data([10]))) }
+            }
+            restoredPrefix = visible
+            normalCursorLine = nil
         }
-        if !nowAlternate { restoredPrefix = lastNormalLine }
         prefix.clear()
         carriedRemovedBytes = 0
         alternate = nowAlternate
         nextRow = absoluteCursorRow(terminal)
-        omitCurrentLine = !nowAlternate && omitRestoredLineAfterResume
-        if !nowAlternate { omitRestoredLineAfterResume = false }
-        if enabled { emitted.append(.alternateScreen(entered: nowAlternate, at: at)) }
+        if nowAlternate {
+            inspectRestoredLine = omitCurrentLine
+        } else {
+            // SwiftTerm has already restored the normal buffer and cursor here.
+            // Only a partial line needs omission; a blank prompt must accept new output.
+            let omit = inspectRestoredLine && cursorLineIsPartial(terminal)
+            if omit && !omitCurrentLine { emitted.append(.omittedPartialLine) }
+            omitCurrentLine = omit
+            if inspectRestoredLine { restoredPrefix.removeAll() }
+            inspectRestoredLine = false
+        }
+        emitted.append(.alternateScreen(entered: nowAlternate, at: at))
     }
 
     func pause(_ terminal: Terminal) {
@@ -73,12 +89,13 @@ final class TerminalTextCapture {
         if tail.removedBytes > 0 { emitted.append(.truncatedLongLine) }
         if !tail.data.isEmpty { emitted.append(.text(tail.data + Data([10]))) }
         enabled = false
-        prefix.clear()
+        prefix = BoundedUTF8Tail(capacity: prefix.capacity)
+        normalCursorLine = nil
         restoredPrefix.removeAll(); carriedRemovedBytes = 0
-        nextRow = absoluteCursorRow(terminal)
+        nextRow = nil
     }
 
-    func resume(_ terminal: Terminal) {
+    func resume(_ terminal: Terminal, hasPartialScalar: Bool) {
         guard !enabled else { return }
         enabled = true
         prefix.clear()
@@ -86,15 +103,16 @@ final class TerminalTextCapture {
         alternate = terminal.isCurrentBufferAlternate
         nextRow = absoluteCursorRow(terminal)
         // Do not accidentally export a partially entered command from while logging was off.
-        omitRestoredLineAfterResume = alternate && !lastNormalLine.isEmpty
-        omitCurrentLine = !alternate && !visibleCursorLine(terminal).isEmpty
-        if omitCurrentLine || omitRestoredLineAfterResume { emitted.append(.omittedPartialLine) }
+        inspectRestoredLine = alternate
+        omitCurrentLine = !alternate && (hasPartialScalar || cursorLineIsPartial(terminal))
+        if omitCurrentLine { emitted.append(.omittedPartialLine) }
     }
 
     /// Reflow is not new terminal output. Preserve the pending logical line across resize.
     func willResize(_ terminal: Terminal) -> TerminalLogTail { pendingSnapshot(terminal) }
 
     func didResize(_ terminal: Terminal, pending: TerminalLogTail) {
+        guard enabled else { return }
         nextRow = absoluteCursorRow(terminal)
         prefix.clear()
         carriedRemovedBytes = pending.removedBytes
@@ -108,7 +126,7 @@ final class TerminalTextCapture {
             discontinuities += 1
             if enabled { emitted.append(.discontinuity) }
         }
-        lastNormalLine = visible
+        normalCursorLine = nextRow.flatMap { terminal.getScrollInvariantLine(row: $0) }
     }
 
     func pendingText(_ terminal: Terminal) -> Data { pendingSnapshot(terminal).data }
@@ -129,14 +147,15 @@ final class TerminalTextCapture {
         return result
     }
 
-    private func drain(_ terminal: Terminal, isLinefeed: Bool) {
-        guard !alternate else { return }
+    @discardableResult
+    private func drain(_ terminal: Terminal, isLinefeed: Bool) -> Int? {
+        guard enabled, !alternate else { return nil }
         let cursor = absoluteCursorRow(terminal)
         let oldest = terminal.buffer.totalLinesTrimmed
         if nextRow == nil { nextRow = cursor }
         if nextRow! < oldest {
             discontinuities += 1
-            if enabled { emitted.append(.discontinuity) }
+            emitted.append(.discontinuity)
             prefix.clear(); nextRow = oldest
         }
         if cursor < nextRow! {
@@ -149,7 +168,7 @@ final class TerminalTextCapture {
         while let row = nextRow, row < cursor {
             guard let line = terminal.getScrollInvariantLine(row: row) else { break }
             let continuation = terminal.getScrollInvariantLine(row: row + 1)?.isWrapped == true
-            if enabled && !omitCurrentLine {
+            if !omitCurrentLine {
                 let text = line.translateToString(trimRight: true,
                     skipNullCellsFollowingWide: true, characterProvider: { terminal.getCharacter(for: $0) })
                     .replacingOccurrences(of: "\0", with: " ")
@@ -159,7 +178,7 @@ final class TerminalTextCapture {
             }
             nextRow = row + 1
             if !continuation {
-                if enabled && !omitCurrentLine {
+                if !omitCurrentLine {
                     if prefix.removedBytes + carriedRemovedBytes > 0 { emitted.append(.truncatedLongLine) }
                     emitted.append(.text(prefix.data() + Data([10])))
                 }
@@ -167,10 +186,20 @@ final class TerminalTextCapture {
                 restoredPrefix.removeAll(); carriedRemovedBytes = 0
             }
         }
+        return cursor
+    }
+
+    private func cursorLineIsPartial(_ terminal: Terminal) -> Bool {
+        guard let line = terminal.getScrollInvariantLine(row: absoluteCursorRow(terminal)) else { return false }
+        return line.isWrapped || line.getTrimmedLength() > 0
     }
 
     private func visibleCursorLine(_ terminal: Terminal) -> Data {
-        guard let line = terminal.getScrollInvariantLine(row: absoluteCursorRow(terminal)) else { return Data() }
+        text(of: terminal.getScrollInvariantLine(row: absoluteCursorRow(terminal)), in: terminal)
+    }
+
+    private func text(of line: BufferLine?, in terminal: Terminal) -> Data {
+        guard let line else { return Data() }
         let text = line.translateToString(trimRight: true, skipNullCellsFollowingWide: true,
             characterProvider: { terminal.getCharacter(for: $0) })
             .replacingOccurrences(of: "\0", with: " ")
@@ -182,11 +211,22 @@ final class TerminalTextCapture {
     private func absoluteCursorRow(_ terminal: Terminal) -> Int {
         var low = terminal.rows
         var high = terminal.buffer.getCorrectBufferLength(terminal.rows)
+        // Most feeds keep the same length. Check both edges before using the hint,
+        // including after resizing, scrollback trimming and buffer switches.
+        if cachedBufferLength >= low, cachedBufferLength <= high,
+           terminal.bufferLine(atRow: cachedBufferLength - 1) != nil {
+            if terminal.bufferLine(atRow: cachedBufferLength) == nil {
+                return terminal.buffer.totalLinesTrimmed + cachedBufferLength - low + terminal.buffer.y
+            }
+            low = min(high, cachedBufferLength + 1)
+            if terminal.bufferLine(atRow: low) == nil { high = low }
+        }
         while low < high {
             let middle = low + (high - low) / 2
             if terminal.bufferLine(atRow: middle) == nil { high = middle }
             else { low = middle + 1 }
         }
+        cachedBufferLength = low
         return terminal.buffer.totalLinesTrimmed + max(0, low - terminal.rows) + terminal.buffer.y
     }
 }

@@ -15,6 +15,8 @@ Actions Artifact 和 Release 的安装附件均以 **DMG 原文件**提供：直
 
 云端使用预装的开发工具，本机仍可沿用现有 Command Line Tools。工作流不会要求把个人 GitHub SSH 私钥、Apple 账号、Developer ID 证书或私钥放入仓库。
 
+CI 的基础回归构建一份 Debug 应用与验证工具。通过资源搬迁检查后，后续六项专项检查复用这份产物，并各自检查完成标记。单独运行专项脚本时，脚本会自行构建。
+
 ## 查看 CI
 
 `CI` 在以下情况下运行：

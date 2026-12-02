@@ -94,6 +94,8 @@ enum M101TerminalLoggingVerification {
             try await settingsPreview(l10n: english)
             try await preferences()
             try await files(directory: directory)
+            try await historyCleanup(directory: directory)
+            try pauseBoundaries()
             try await remote(directory: directory, l10n: l10n)
             try await local(helper: helperURL, directory: directory, l10n: english)
             try check(await TerminalLogLifecycle.shared.finishAll(), "Application shutdown did not drain healthy logs")
@@ -108,6 +110,72 @@ enum M101TerminalLoggingVerification {
             throw error
         }
         print("PASS M10.1 application logging integration completed")
+    }
+
+    private static func pauseBoundaries() throws {
+        let labels = TerminalMenuLabels(copy: "Copy", paste: "Paste", selectAll: "Select All", accessibilityLabel: "Terminal")
+        let view = try TerminalViewBridge.makeView(settings: .defaults, labels: labels,
+            callbacks: TerminalCallbacks(onInput: { _ in }, onResize: { _ in }))
+        defer { TerminalViewBridge.shutdown(view) }
+        guard let surface = view as? any TerminalSurface else { throw failure("Missing log capture surface") }
+        let limit = TerminalSettings.defaults.logLimitBytes
+        func feed(_ text: String) { surface.feed(Array(text.utf8)[...]) }
+        func toggle(_ enabled: Bool) { surface.setLogCapture(enabled: enabled, limit: limit) }
+        func checkText(_ expected: String) throws {
+            let text = surface.takeLogEvents().reduce(into: Data()) { result, event in
+                if case let .text(data) = event { result.append(data) }
+            }
+            try check(text == Data(expected.utf8), "Unexpected text across log pause/resume: \(String(decoding: text, as: UTF8.self))")
+        }
+        surface.beginLogCapture(enabled: false, limit: limit)
+        feed(String(repeating: "paused line\r\n", count: 150) + "paused prefix")
+        view.setFrameSize(NSSize(width: 550, height: 300))
+        feed("\u{1b}[3")
+        try checkText("")
+        toggle(true)
+        feed("2m continuation\r\nnew 中文🙂\r\n")
+        try checkText("new 中文🙂\n")
+
+        // A scalar can be split across the switch before its first cell is visible.
+        toggle(false)
+        let emoji = Array("🙂".utf8)
+        surface.feed(emoji.prefix(2))
+        toggle(true)
+        surface.feed(emoji.suffix(2))
+        feed(" partial\r\nafter scalar\r\n")
+        try checkText("after scalar\n")
+
+        for normalLine in ["private prefix", ""] {
+            toggle(false)
+            feed(normalLine + "\u{1b}[?104")
+            feed("9hhidden editor")
+            feed("\u{1b}[?1049")
+            toggle(true)
+            feed("l")
+            if !normalLine.isEmpty { feed(" continuation\r\n") }
+            feed("first complete line\r\n")
+            try checkText("first complete line\n")
+        }
+
+        feed("\u{1b}[?1049h")
+        toggle(false)
+        feed("hidden\u{1b}[?1049lprivate line\r\n")
+        toggle(true)
+        feed("after editor\r\n")
+        try checkText("after editor\n")
+
+        toggle(false)
+        feed("private before editor\u{1b}[?104")
+        toggle(true)
+        feed("9hhidden\u{1b}[?1049l continued\r\nfirst after editor\r\n")
+        try checkText("first after editor\n")
+
+        feed("logged before editor\u{1b}[?104")
+        feed("9hhidden\u{1b}[?1049l continued\r\nfirst full line\r\n")
+        try checkText("logged before editor\n continued\nfirst full line\n")
+        feed("one prompt\u{1b}[?1049hfirst\u{1b}[?1049l\u{1b}[?1049hsecond\u{1b}[?1049l done\r\n")
+        try checkText("one prompt\n done\n")
+        print("PASS paused log feed: scroll, resize, split CSI and UTF-8, alternate screens and first complete line on resume")
     }
 
     private static func settingsPreview(l10n: L10n) async throws {
@@ -144,6 +212,14 @@ enum M101TerminalLoggingVerification {
             guard value.logEnabled && value.logLimitMB == 5 && value.fontName == "Monaco" && value.fontSize == 18 else {
                 throw LogIntegrationFailure(description: "Legacy settings were not preserved")
             }
+            guard !value.compactTabHistory, value.forWorkspace(manyTabs: true) == value else {
+                throw LogIntegrationFailure(description: "Legacy history retention changed")
+            }
+            value.compactTabHistory = true
+            guard value.forWorkspace(manyTabs: true).scrollbackLines == 2_000,
+                  value.forWorkspace(manyTabs: false).scrollbackLines == 12_000 else {
+                throw LogIntegrationFailure(description: "Workspace scrollback policy changed")
+            }
             value.logEnabled = false; value.logLimitMB = 7
             try await repository.save(value)
             guard try await repository.load() == value else { throw LogIntegrationFailure(description: "Log settings did not persist") }
@@ -154,6 +230,33 @@ enum M101TerminalLoggingVerification {
             }
         }.value
         print("PASS logging preferences: default-on 5 MB, legacy migration, persistence and capacity validation")
+    }
+
+    private static func historyCleanup(directory: URL) async throws {
+        let root = directory.appendingPathComponent("history")
+        let storage = FileTerminalLogStorage(root: root)
+        let otherWindow = FileTerminalLogStorage(root: root)
+        let held = try await storage.create(connectionID: UUID(), limit: 1_000_000, olderRemoved: "older")
+        let bytes = Data(repeating: 65, count: 200_000)
+        try await held.append(bytes)
+        try await held.close()
+        let id = UUID()
+        var retired: (any TerminalLogStore)? = try await storage.create(connectionID: id, limit: 1_000_000, olderRemoved: "older")
+        try await retired?.append(bytes)
+        try await retired?.close()
+        let folder = root.appendingPathComponent(id.uuidString)
+        let export = folder.appendingPathComponent("00009999.log")
+        try await storage.export(bytes, to: export)
+        retired = nil
+        try await waitAsync("Retired store stayed locked") {
+            (try? await otherWindow.usage().reclaimableBytes) == Int64(bytes.count)
+        }
+        try check(try await otherWindow.usage().totalBytes == Int64(3 * bytes.count), "Log usage totals changed")
+        try await otherWindow.clearRetiredHistory()
+        try check(try await held.snapshot(tail: .empty) == bytes, "Clearing history removed a disconnected but exportable log")
+        try check(try Data(contentsOf: export) == bytes, "A user export inside the cache was removed")
+        try check(try await storage.usage().reclaimableBytes == 0, "Clearing left reclaimable segments")
+        print("PASS history cleanup: active and disconnected stores protected across managers, retired segments cleared, exports preserved")
     }
 
     private static func files(directory: URL) async throws {
@@ -202,6 +305,18 @@ enum M101TerminalLoggingVerification {
         try check(try await first.snapshot(tail: .empty) == restarted, "Closed log was not exportable")
         do { try await first.append(Data("closed".utf8)); throw failure("Closed store accepted output") }
         catch TerminalLogError.writeFailed { }
+        // Put the capacity boundary inside an emoji, first on disk and then in the pending line.
+        let marker = Data("[DockShell] OLDER_REMOVED\n".utf8)
+        let suffix = Data(repeating: 0x61, count: 1_000_000 - marker.count - 2)
+        let emoji = Data("🙂".utf8)
+        try await second.setLimit(1_000_000)
+        try await second.beginRecording()
+        try await second.append(emoji)
+        let diskCut = try await second.snapshot(tail: TerminalLogTail(data: suffix, removedBytes: 1))
+        try check(diskCut == marker + suffix, "Snapshot split a scalar in a restarted disk segment")
+        let slicedTail = (Data([0]) + emoji + suffix).dropFirst()
+        let tailCut = try await second.snapshot(tail: TerminalLogTail(data: slicedTail, removedBytes: 1))
+        try check(tailCut == diskCut, "Snapshot split a scalar in the pending line or kept earlier disk bytes")
         for index in 1...256 {
             try await second.beginRecording()
             try await second.append(Data("Recording \(index) 中文🙂\n".utf8))

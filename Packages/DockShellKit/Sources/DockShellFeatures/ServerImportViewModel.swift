@@ -7,9 +7,9 @@ public enum ServerImportKind: Sendable { case sshConfiguration, csv }
 /// Import-only presentation state. Reading and key validation stay behind actor/protocol boundaries.
 @MainActor
 public final class ServerImportViewModel: ObservableObject {
-    @Published public var rows: [ServerImportRow] = []
-    @Published public var existingGroupID: UUID?
-    @Published public var groupName = "local-ssh-config"
+    @Published public var rows: [ServerImportRow] = [] { didSet { cachedPreview = nil } }
+    @Published public var existingGroupID: UUID? { didSet { cachedPreview = nil } }
+    @Published public var groupName = "local-ssh-config" { didSet { cachedPreview = nil } }
     @Published public private(set) var isLoading = false
     @Published public private(set) var isSaving = false
     @Published public private(set) var sourceURL: URL?
@@ -19,6 +19,12 @@ public final class ServerImportViewModel: ObservableObject {
     @Published public var csvText = ""
     @Published public private(set) var showsCSVInput: Bool
     @Published public private(set) var errorLine: Int?
+    private struct Preview {
+        let catalogRevision: UInt64
+        let rows: [ServerImportRow]
+        let duplicates: Set<UUID>
+    }
+    private var cachedPreview: Preview?
     public let workspace: WorkspaceViewModel
     public let kind: ServerImportKind
 
@@ -37,26 +43,44 @@ public final class ServerImportViewModel: ObservableObject {
     }
 
     /// Recompute against the destination group, including duplicate names earlier in this preview.
-    public var duplicateIDs: Set<UUID> {
+    private var preview: Preview {
+        if let cachedPreview, cachedPreview.catalogRevision == workspace.catalogRevision { return cachedPreview }
         let groupID = existingGroupID ?? workspace.groups.first {
             ServerImportNames.normalized($0.name) == ServerImportNames.normalized(groupName)
         }?.id
-        var names = Set(workspace.profiles.filter { groupID != nil && $0.groupID == groupID }
-            .map { ServerImportNames.normalized($0.name) })
+        var names: Set<String> = []
+        if let groupID {
+            for profile in workspace.profiles where profile.groupID == groupID { names.insert(ServerImportNames.normalized(profile.name)) }
+        }
+        var selected: [ServerImportRow] = []
         var duplicates: Set<UUID> = []
         for row in rows where row.selected && row.isValidForImport {
+            selected.append(row)
             if !names.insert(ServerImportNames.normalized(row.name)).inserted { duplicates.insert(row.id) }
         }
-        return duplicates
+        let result = Preview(catalogRevision: workspace.catalogRevision, rows: selected, duplicates: duplicates)
+        cachedPreview = result
+        return result
     }
-
-    public var importableRows: [ServerImportRow] {
-        rows.filter { $0.selected && $0.isValidForImport }
-    }
+    public var duplicateIDs: Set<UUID> { preview.duplicates }
+    public var importableRows: [ServerImportRow] { preview.rows }
     public var readyCount: Int { importableRows.count - duplicateIDs.count }
     public var canSave: Bool { !showsCSVInput && !isLoading && !isSaving && receipt == nil && hasValidGroup && !importableRows.isEmpty }
     public var canPreviewCSV: Bool {
         !csvText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isLoading && !isSaving
+    }
+
+    public func setAllRowsSelected(_ selected: Bool) {
+        var updated = rows
+        var changed = false
+        for index in updated.indices {
+            let shouldSelect = selected && updated[index].issues.isEmpty
+            if updated[index].selected != shouldSelect {
+                updated[index].selected = shouldSelect
+                changed = true
+            }
+        }
+        if changed { rows = updated }
     }
 
     public func load(from url: URL? = nil) async {

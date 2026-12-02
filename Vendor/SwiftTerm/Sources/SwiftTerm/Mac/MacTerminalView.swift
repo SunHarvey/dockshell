@@ -590,6 +590,17 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     }
 #endif
 
+    open override func viewDidHide() {
+        super.viewDidHide()
+        updateTextBlinkLifecycle()
+    }
+
+    open override func viewDidUnhide() {
+        super.viewDidUnhide()
+        updateTextBlinkLifecycle()
+        needsDisplay = true
+    }
+
     open override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         startWindowMouseMovedFallback()

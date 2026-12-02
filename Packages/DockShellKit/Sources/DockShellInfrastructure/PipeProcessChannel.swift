@@ -61,6 +61,7 @@ public actor PipeProcessChannel: SFTPByteChannel {
     private var reading = false
     private var closed = false
     private var activeWriter: UUID?
+    private let writeQueue = ProcessWriteQueue()
     private struct Writer {
         let id: UUID
         let byteCount: Int
@@ -146,6 +147,9 @@ public actor PipeProcessChannel: SFTPByteChannel {
     /// transport accepted the data, not that the SFTP server acknowledged it.
     public func write(_ bytes: Data) async throws {
         guard bytes.count <= Self.maximumWriteBytes else { throw PipeProcessError.capacityExceeded }
+        try Task.checkCancellation()
+        guard !closed else { throw PipeProcessError.closed }
+        if activeWriter == nil, writeQueue.tryEnqueue(bytes, in: reference.pointer) { return }
         let id = UUID()
         try await withTaskCancellationHandler {
             try Task.checkCancellation()
@@ -170,7 +174,7 @@ public actor PipeProcessChannel: SFTPByteChannel {
             let operation = try PipeOperationReference(session: reference)
             try await withTaskCancellationHandler {
                 try Task.checkCancellation()
-                try await Self.blocking {
+                try await writeQueue.withBackpressure {
                     let result = bytes.withUnsafeBytes { buffer in
                         ds_pty_session_write(operation.pointer, buffer.baseAddress, buffer.count)
                     }

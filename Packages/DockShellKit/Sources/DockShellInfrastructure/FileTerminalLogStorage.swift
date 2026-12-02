@@ -3,21 +3,17 @@ import DockShellDomain
 import Foundation
 
 /// One sleeping IO worker is shared by all connections. Paths derive from system APIs.
-public final class FileTerminalLogStorage: TerminalLogStorage, Sendable {
+public final class FileTerminalLogStorage: TerminalLogStorage, TerminalLogHistoryManaging, Sendable {
     private let root: URL?
     private let worker = TerminalLogFileWorker()
+    private let maintenance = DispatchQueue(label: "DockShell.log-history", qos: .utility)
     public init(root: URL? = nil) { self.root = root }
 
     public func create(connectionID: UUID, limit: Int, olderRemoved: String) async throws -> any TerminalLogStore {
         let root = root
         let files = try await worker.perform {
             guard (1_000_000...100_000_000).contains(limit) else { throw TerminalLogError.unavailable }
-            let base: URL
-            if let root { base = root }
-            else {
-                base = try FileManager.default.url(for: .libraryDirectory, in: .userDomainMask,
-                    appropriateFor: nil, create: true).appendingPathComponent("Logs/DockShell", isDirectory: true)
-            }
+            let base = try Self.baseURL(root)
             try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700])
             var info = stat()
@@ -29,6 +25,28 @@ public final class FileTerminalLogStorage: TerminalLogStorage, Sendable {
             return files
         }
         return FileTerminalLogStore(worker: worker, files: files)
+    }
+
+    private static func baseURL(_ root: URL?) throws -> URL {
+        if let root { return root }
+        return try FileManager.default.url(for: .libraryDirectory, in: .userDomainMask,
+            appropriateFor: nil, create: false).appendingPathComponent("Logs/DockShell", isDirectory: true)
+    }
+
+    public func usage() async throws -> TerminalLogUsage {
+        try await scanHistory(remove: false)
+    }
+
+    public func clearRetiredHistory() async throws {
+        _ = try await scanHistory(remove: true)
+    }
+
+    private func scanHistory(remove: Bool) async throws -> TerminalLogUsage {
+        try await withCheckedThrowingContinuation { continuation in
+            maintenance.async { [root] in
+                continuation.resume(with: Result { try TerminalLogHistory.scan(Self.baseURL(root), remove: remove) })
+            }
+        }
     }
 
     public func export(_ snapshot: Data, to destination: URL) async throws {
@@ -155,6 +173,11 @@ private final class TerminalLogFiles: @unchecked Sendable {
         guard mkdir(directory.path, 0o700) == 0 else { throw fail("Cannot create an exclusive connection log directory") }
         directoryFD = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard directoryFD >= 0 else { throw fail("Cannot open the connection log directory") }
+        var locked: Int32
+        repeat { locked = flock(directoryFD, LOCK_SH) } while locked < 0 && errno == EINTR
+        guard locked == 0 else {
+            throw fail("Cannot protect the connection log directory")
+        }
         var info = stat()
         guard fstat(directoryFD, &info) == 0, info.st_uid == geteuid() else { throw fail("Unexpected log directory owner") }
     }
@@ -167,25 +190,26 @@ private final class TerminalLogFiles: @unchecked Sendable {
 
     func append(_ data: Data) throws {
         guard !closed, directoryFD >= 0 else { throw fail("Log store is closed") }
-        let bytes = Array(data)
-        var offset = 0
-        while offset < bytes.count {
-            if segments.isEmpty || segments.last!.bytes == segmentBytes { try openSegment() }
-            var count = min(bytes.count - offset, segmentBytes - segments.last!.bytes)
-            while count > 0 && offset + count < bytes.count && bytes[offset + count] & 0xc0 == 0x80 { count -= 1 }
-            if count == 0 { try openSegment(); continue }
-            let part = Data(bytes[offset..<(offset + count)])
-            let previousSize = segments[segments.count - 1].bytes
-            do { try Self.writeAll(part, to: currentFD) }
-            catch {
-                // Preserve the preceding valid UTF-8 boundary after a partial failed write.
-                guard ftruncate(currentFD, off_t(previousSize)) == 0 else { throw fail("Log write failed and rollback failed") }
-                throw error
+        try data.withUnsafeBytes { bytes in
+            var offset = 0
+            while offset < bytes.count {
+                if segments.isEmpty || segments.last!.bytes == segmentBytes { try openSegment() }
+                var count = min(bytes.count - offset, segmentBytes - segments.last!.bytes)
+                while count > 0 && offset + count < bytes.count && bytes[offset + count] & 0xc0 == 0x80 { count -= 1 }
+                if count == 0 { try openSegment(); continue }
+                let previousSize = segments[segments.count - 1].bytes
+                let part = UnsafeRawBufferPointer(rebasing: bytes[offset..<(offset + count)])
+                do { try Self.writeAll(part, to: currentFD) }
+                catch {
+                    // Preserve the preceding valid UTF-8 boundary after a partial failed write.
+                    guard ftruncate(currentFD, off_t(previousSize)) == 0 else { throw fail("Log write failed and rollback failed") }
+                    throw error
+                }
+                segments[segments.count - 1].bytes += count
+                byteCount += count
+                offset += count
+                try trim()
             }
-            segments[segments.count - 1].bytes += count
-            byteCount += count
-            offset += count
-            try trim()
         }
     }
 
@@ -197,6 +221,7 @@ private final class TerminalLogFiles: @unchecked Sendable {
         guard currentFD >= 0 else { throw fail("Cannot create an exclusive log segment") }
         var info = stat()
         guard fstat(currentFD, &info) == 0 else { throw fail("Cannot inspect a log segment") }
+        TerminalLogHistory.markSegment(currentFD, inode: info.st_ino)
         segments.append(Segment(name: name, bytes: 0, inode: info.st_ino, device: info.st_dev))
     }
 
@@ -224,36 +249,55 @@ private final class TerminalLogFiles: @unchecked Sendable {
         guard directoryFD >= 0 else { throw fail("Log store is not initialized") }
         guard String(data: tail.data, encoding: .utf8) != nil else { throw fail("Pending log text is not valid UTF-8") }
         let retainedBytes = byteCount - earlierByteCount
+        let total = retainedBytes + tail.data.count
+        let marker = (rotated || tail.removedBytes > 0 || total > limit) ? truncation : Data()
+        guard marker.count <= limit else { throw fail("Truncation marker exceeds log capacity") }
+        let skipped = max(0, total - (limit - marker.count))
         var result = Data()
-        result.reserveCapacity(min(limit + segmentBytes, retainedBytes + tail.data.count))
-        var preceding = earlierByteCount
-        for segment in segments {
-            if preceding >= segment.bytes {
-                preceding -= segment.bytes
-                continue
+        result.reserveCapacity(marker.count + total - skipped)
+        result.append(marker)
+
+        // The budget may cut a scalar in either a disk segment or the pending line.
+        var alignFirstByte = skipped > 0
+        func appendSuffix(_ bytes: UnsafeRawBufferPointer) {
+            guard let base = bytes.bindMemory(to: UInt8.self).baseAddress else { return }
+            var start = 0
+            if alignFirstByte {
+                while start < bytes.count && bytes[start] & 0xc0 == 0x80 { start += 1 }
+                guard start < bytes.count else { return }
+                alignFirstByte = false
             }
+            result.append(base.advanced(by: start), count: bytes.count - start)
+        }
+
+        var buffer = [UInt8](repeating: 0, count: min(segmentBytes, max(0, retainedBytes - skipped)))
+        // All offsets are relative to the beginning of the current recording.
+        var segmentStart = -earlierByteCount
+        for segment in segments {
+            let segmentEnd = segmentStart + segment.bytes
+            defer { segmentStart = segmentEnd }
+            guard segmentEnd > 0 else { continue }
             try verify(segment)
+            guard segmentEnd > skipped else { continue }
             let fd = openat(directoryFD, segment.name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
             guard fd >= 0 else { throw fail("Cannot read a retained segment") }
             defer { Darwin.close(fd) }
             var info = stat()
             guard fstat(fd, &info) == 0, info.st_ino == segment.inode, info.st_dev == segment.device,
                   info.st_size == segment.bytes else { throw fail("A retained log segment changed") }
-            var offset = preceding
-            preceding = 0
-            while offset < segment.bytes {
-                var buffer = [UInt8](repeating: 0, count: min(segment.bytes - offset, 65_536))
-                let count = pread(fd, &buffer, buffer.count, off_t(offset))
-                if count < 0 && errno == EINTR { continue }
-                guard count > 0 else { throw fail("Cannot read a complete retained segment") }
-                result.append(contentsOf: buffer.prefix(count)); offset += count
+            var offset = max(0, skipped - segmentStart)
+            try buffer.withUnsafeMutableBytes { scratch in
+                while offset < segment.bytes {
+                    let count = pread(fd, scratch.baseAddress, min(scratch.count, segment.bytes - offset), off_t(offset))
+                    if count < 0 && errno == EINTR { continue }
+                    guard count > 0 else { throw fail("Cannot read a complete retained segment") }
+                    appendSuffix(UnsafeRawBufferPointer(rebasing: scratch[..<count]))
+                    offset += count
+                }
             }
         }
-        result.append(tail.data)
-        if rotated || tail.removedBytes > 0 || result.count > limit {
-            var bounded = BoundedUTF8Tail(capacity: limit - truncation.count)
-            bounded.append(result)
-            result = truncation + bounded.data()
+        tail.data.withUnsafeBytes { bytes in
+            appendSuffix(UnsafeRawBufferPointer(rebasing: bytes[max(0, skipped - retainedBytes)...]))
         }
         guard result.count <= limit, String(data: result, encoding: .utf8) != nil else { throw fail("Invalid bounded snapshot") }
         return result
@@ -294,7 +338,7 @@ private final class TerminalLogFiles: @unchecked Sendable {
         let fd = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw fail("Cannot create an exclusive export file") }
         defer { Darwin.close(fd); unlinkat(directory, temporary, 0) }
-        try writeAll(bytes, to: fd)
+        try bytes.withUnsafeBytes { try writeAll($0, to: fd) }
         guard fsync(fd) == 0 else { throw fail("Cannot synchronize the export") }
         guard linkat(directory, temporary, directory, name, 0) == 0 else {
             if errno == EEXIST { throw TerminalLogError.destinationExists }
@@ -302,16 +346,14 @@ private final class TerminalLogFiles: @unchecked Sendable {
         }
     }
 
-    private static func writeAll(_ bytes: Data, to fd: Int32) throws {
-        try bytes.withUnsafeBytes { raw in
-            guard let start = raw.baseAddress else { return }
-            var offset = 0
-            while offset < raw.count {
-                let count = write(fd, start.advanced(by: offset), raw.count - offset)
-                if count < 0 && errno == EINTR { continue }
-                guard count > 0 else { throw fail("Log file write failed") }
-                offset += count
-            }
+    private static func writeAll(_ bytes: UnsafeRawBufferPointer, to fd: Int32) throws {
+        guard let start = bytes.baseAddress else { return }
+        var offset = 0
+        while offset < bytes.count {
+            let count = write(fd, start.advanced(by: offset), bytes.count - offset)
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else { throw fail("Log file write failed") }
+            offset += count
         }
     }
 

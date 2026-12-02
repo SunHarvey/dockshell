@@ -8,9 +8,7 @@ export DOCKSHELL_APP_OUTPUT_ROOT
 . "$DOCKSHELL_ROOT/Scripts/common.sh"
 configuration=${1:-debug}
 check_configuration "$configuration"
-sh "$DOCKSHELL_ROOT/Scripts/build.sh" "$configuration"
-build_verifier "$configuration"
-bin_path=$(swift_build -c "$configuration" --show-bin-path)
+prepare_verification "$configuration"
 app="$DOCKSHELL_APP_OUTPUT_ROOT/$configuration/DockShell.app"
 log=$(mktemp "${TMPDIR:-/tmp}/dockshell-server-import.XXXXXX")
 trap 'rm -f "$log"' EXIT HUP INT TERM

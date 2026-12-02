@@ -9,6 +9,7 @@ struct SFTPTransferSelectionControls: View {
     @ObservedObject var browser: SFTPBrowserViewModel
     @ObservedObject var transfers: SFTPTransfersViewModel
     @Binding var selection: Set<Data>
+    let canDownloadSelection: Bool
     let l10n: L10n
     @ViewState<NSOpenPanel?> private var picker: NSOpenPanel?
     @ViewState<UUID?> private var pickerID: UUID?
@@ -21,13 +22,13 @@ struct SFTPTransferSelectionControls: View {
             }
             .help(l10n.string(.transferUploadPrompt))
             .accessibilityIdentifier("dockshell.sftp.upload")
-            .disabled(!browser.canNavigate || browser.currentPath == nil || !transfers.acceptsNewJobs || picker != nil)
+            .disabled(!browser.canNavigate || browser.currentPath == nil || !transfers.acceptsNewJobs || pickerID != nil)
             Button(action: chooseDownload) {
                 Label(l10n.string(.transferDownload), systemImage: "arrow.down")
             }
-            .help(l10n.string(.transferFileOnly))
+            .help(l10n.string(.transferDownloadSelection))
             .accessibilityIdentifier("dockshell.sftp.download")
-            .disabled(!browser.canNavigate || !transfers.acceptsNewJobs || selectedFiles.isEmpty || selectedFiles.count != selection.count || picker != nil)
+            .disabled(!browser.canNavigate || !transfers.acceptsNewJobs || !canDownloadSelection || pickerID != nil)
             Spacer(minLength: 0)
         }
         .font(.system(size: 11)).controlSize(.small).buttonStyle(.bordered)
@@ -46,82 +47,90 @@ struct SFTPTransferSelectionControls: View {
         }
     }
 
-    private var selectedFiles: [SFTPBrowserEntry] {
-        browser.visibleEntries.filter { selection.contains($0.id) && $0.kind == .file }
+    private var selectedItems: [SFTPBrowserEntry] {
+        browser.visibleEntries.filter { selection.contains($0.id) && $0.canTransfer }
     }
 
     private func chooseUpload() {
-        guard picker == nil, browser.canNavigate, transfers.acceptsNewJobs, let profile = browser.profile,
+        guard pickerID == nil, browser.canNavigate, transfers.acceptsNewJobs, let profile = browser.profile,
               let directory = browser.currentPath else { return }
+        present(Self.uploadPanel(l10n: l10n), profile: profile) { urls in
+            try await Self.uploadRequests(urls, to: directory)
+        }
+    }
+
+    static func uploadPanel(l10n: L10n) -> NSOpenPanel {
         let panel = NSOpenPanel()
-        panel.canChooseFiles = true; panel.canChooseDirectories = false
+        panel.canChooseFiles = true; panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true; panel.resolvesAliases = false
         panel.treatsFilePackagesAsDirectories = true
         panel.message = l10n.string(.transferUploadPrompt)
         panel.prompt = l10n.string(.transferUpload)
-        present(panel) { urls in
-            guard browser.phase != .idle, browser.profile == profile, transfers.acceptsNewJobs else { return }
-            guard urls.count <= 100 else { selectionError = .queueLimit; return }
-            do {
-                let requests = try urls.map { url in
-                    let name = url.lastPathComponent
-                    guard Self.validComponent(name), url.isFileURL else { throw SFTPTransferError.invalidPath }
-                    return SFTPTransferRequest(direction: .upload, localURL: url,
-                                               remotePath: try directory.appending(name))
-                }
-                transfers.enqueue(requests, profile: profile)
-            } catch { selectionError = .invalidPath }
+        return panel
+    }
+
+    nonisolated static func uploadRequests(_ urls: [URL], to directory: RemotePath) async throws -> [SFTPTransferRequest] {
+        guard urls.count <= 100 else { throw SFTPTransferError.queueLimit }
+        return try urls.map { url in
+            let name = url.lastPathComponent
+            guard url.isFileURL, !name.isEmpty, name != ".", name != "..", !name.contains("/"), name.utf8.count <= 255 else {
+                throw SFTPTransferError.invalidPath
+            }
+            let type = try url.resourceValues(forKeys: [.fileResourceTypeKey]).fileResourceType
+            guard type == .regular || type == .directory else { throw SFTPTransferError.unsupportedFile }
+            return SFTPTransferRequest(direction: .upload, localURL: url,
+                                       remotePath: try directory.appending(name), isDirectory: type == .directory)
         }
     }
 
     private func chooseDownload() {
-        let files = selectedFiles
-        guard picker == nil, browser.canNavigate, transfers.acceptsNewJobs, !files.isEmpty, files.count == selection.count,
+        let items = selectedItems
+        guard pickerID == nil, browser.canNavigate, transfers.acceptsNewJobs, !items.isEmpty, items.count == selection.count,
               let profile = browser.profile, let directory = browser.currentPath else { return }
-        guard files.count <= 100 else { selectionError = .queueLimit; return }
+        guard items.count <= 100 else { selectionError = .queueLimit; return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false; panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false; panel.canCreateDirectories = true
         panel.message = l10n.string(.transferDownloadPrompt)
         panel.prompt = l10n.string(.transferDownload)
-        present(panel) { urls in
-            guard browser.phase != .idle, browser.profile == profile, transfers.acceptsNewJobs,
-                  let localDirectory = urls.first else { return }
-            do {
-                let requests = try files.map { entry in
-                    let localName = Self.downloadName(entry.nameBytes)
-                    guard Self.validComponent(localName) else { throw SFTPTransferError.invalidPath }
-                    return SFTPTransferRequest(direction: .download,
-                        localURL: localDirectory.appendingPathComponent(localName),
-                        remotePath: try directory.appending(bytes: entry.nameBytes))
-                }
-                transfers.enqueue(requests, profile: profile)
-            } catch { selectionError = .invalidPath }
+        present(panel, profile: profile) { urls in
+            guard let localDirectory = urls.first else { return [] }
+            return try Self.downloadRequests(items, from: directory, to: localDirectory)
         }
     }
 
-    private func present(_ panel: NSOpenPanel, completion: @escaping @MainActor ([URL]) -> Void) {
+    static func downloadRequests(_ items: [SFTPBrowserEntry], from directory: RemotePath,
+                                 to localDirectory: URL) throws -> [SFTPTransferRequest] {
+        try items.map { entry in
+            guard entry.canTransfer else { throw SFTPTransferError.unsupportedFile }
+            return SFTPTransferRequest(direction: .download,
+                localURL: localDirectory.appendingPathComponent(SFTPBrowserText.downloadName(entry.nameBytes)),
+                remotePath: try directory.appending(bytes: entry.nameBytes), isDirectory: entry.kind == .directory)
+        }
+    }
+
+    private func present(_ panel: NSOpenPanel, profile: ServerProfile,
+                         requests: @escaping @MainActor ([URL]) async throws -> [SFTPTransferRequest]) {
         let id = UUID()
         pickerID = id; picker = panel
         let reply: @MainActor (NSApplication.ModalResponse) -> Void = { response in
             guard pickerID == id else { return }
-            pickerID = nil; picker = nil
-            if response == .OK { completion(panel.urls) }
+            picker = nil
+            guard response == .OK else { pickerID = nil; return }
+            let urls = panel.urls
+            Task {
+                defer { if pickerID == id { pickerID = nil } }
+                do {
+                    let batch = try await requests(urls)
+                    guard pickerID == id, browser.profile == profile, browser.phase != .idle,
+                          transfers.acceptsNewJobs else { return }
+                    transfers.enqueue(batch, profile: profile)
+                } catch {
+                    if pickerID == id { selectionError = error as? SFTPTransferError ?? .localIO }
+                }
+            }
         }
         if let window = NSApp.keyWindow { panel.beginSheetModal(for: window, completionHandler: reply) }
         else { panel.begin(completionHandler: reply) }
-    }
-
-    private static func validComponent(_ name: String) -> Bool {
-        !name.isEmpty && name != "." && name != ".." && !name.contains("/")
-            && !name.contains("\0") && name.utf8.count <= 255
-    }
-
-    private static func downloadName(_ raw: Data) -> String {
-        // A remote name never becomes a local path. Non-UTF-8/control bytes use
-        // the same escaped one-line representation as the directory list.
-        let display = SFTPBrowserText.display(raw)
-        if validComponent(display) { return display }
-        return "download-" + UUID().uuidString
     }
 }

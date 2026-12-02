@@ -6,17 +6,38 @@ import Foundation
 struct TerminalFeedBoundaries {
     private enum State { case text, escape, intermediate, csi, string, stringEscape }
     private var state = State.text
+    private var remainingUTF8Bytes = 0
+    var hasPartialScalar: Bool { remainingUTF8Bytes > 0 }
 
     mutating func segments(_ bytes: ArraySlice<UInt8>) -> [ArraySlice<UInt8>] {
         var result: [ArraySlice<UInt8>] = []
+        scan(bytes) { result.append(bytes[$0]) }
+        return result
+    }
+
+    /// During a pause only the parser boundary at the end of the batch matters.
+    mutating func track(_ bytes: ArraySlice<UInt8>) {
+        scan(bytes) { _ in }
+    }
+
+    private mutating func scan(_ bytes: ArraySlice<UInt8>, emit: (Range<Int>) -> Void) {
         var start = bytes.startIndex
         for index in bytes.indices {
             let byte = bytes[index]
             var complete = false
             switch state {
             case .text:
+                if byte >= 0x80 || remainingUTF8Bytes > 0 {
+                    switch byte {
+                    case 0x80...0xbf: remainingUTF8Bytes = max(0, remainingUTF8Bytes - 1)
+                    case 0xc2...0xdf: remainingUTF8Bytes = 1
+                    case 0xe0...0xef: remainingUTF8Bytes = 2
+                    case 0xf0...0xf4: remainingUTF8Bytes = 3
+                    default: remainingUTF8Bytes = 0
+                    }
+                }
                 if byte < 0x20 || byte == 0x7f {
-                    if start < index { result.append(bytes[start..<index]) }
+                    if start < index { emit(start..<index) }
                     start = index
                     if byte == 0x1b { state = .escape }
                     else { complete = true }
@@ -42,10 +63,9 @@ struct TerminalFeedBoundaries {
                 else if byte != 0x1b { state = .string }
             }
             if complete {
-                result.append(bytes[start...index]); start = index + 1; state = .text
+                emit(start..<(index + 1)); start = index + 1; state = .text
             }
         }
-        if start < bytes.endIndex { result.append(bytes[start..<bytes.endIndex]) }
-        return result
+        if start < bytes.endIndex { emit(start..<bytes.endIndex) }
     }
 }

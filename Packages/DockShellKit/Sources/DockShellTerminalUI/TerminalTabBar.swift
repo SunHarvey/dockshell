@@ -23,7 +23,7 @@ public struct TerminalTabBarItem: Identifiable, Equatable, Sendable {
 }
 
 /// Localized action names are supplied by Features; this adapter contains no user-facing literals.
-public struct TerminalTabBarLabels: Sendable {
+public struct TerminalTabBarLabels: Equatable, Sendable {
     public let close: String
     public let select: String
     public let attention: String
@@ -105,6 +105,8 @@ private final class NativeTerminalTabBar: NSView {
     private var cells: [UUID: NativeTerminalTabCell] = [:]
     private var cellWidths: [UUID: NSLayoutConstraint] = [:]
     private var order: [UUID] = []
+    private var lastItems: [TerminalTabBarItem] = []
+    private var lastLabels: TerminalTabBarLabels?
     private var selectedID: UUID?
     private var identifierPrefix = "dockshell.tab"
     private var fitsSingleTabToWidth = false
@@ -166,6 +168,13 @@ private final class NativeTerminalTabBar: NSView {
         self.onClose = onClose
         self.onMove = onMove
         self.reorderingID = reorderingID
+        guard lastItems != items || self.selectedID != selectedID || lastLabels != labels
+                || self.fitsSingleTabToWidth != fitsSingleTabToWidth else { return }
+        let previousItems = itemsByID
+        let previousSelection = self.selectedID
+        let labelsChanged = lastLabels != labels
+        lastItems = items
+        lastLabels = labels
         itemsByID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
         if let draggedID, itemsByID[draggedID] == nil { cancelTracking() }
         self.fitsSingleTabToWidth = fitsSingleTabToWidth
@@ -198,7 +207,9 @@ private final class NativeTerminalTabBar: NSView {
                 cell.heightAnchor.constraint(equalToConstant: Self.tabHeight).isActive = true
                 cells[item.id] = cell
             }
-            cells[item.id]?.update(item: item, selected: item.id == selectedID, labels: labels)
+            if previousItems[item.id] != item || labelsChanged || (previousSelection == item.id) != (selectedID == item.id) {
+                cells[item.id]?.update(item: item, selected: item.id == selectedID, labels: labels)
+            }
         }
         if order != desiredOrder {
             // Existing cells retain their button identity and accessibility identity across updates.
@@ -244,6 +255,8 @@ private final class NativeTerminalTabBar: NSView {
         reorderingID = nil
         insertionMarker.isHidden = true
         itemsByID.removeAll()
+        lastItems.removeAll()
+        lastLabels = nil
         for cell in cells.values {
             cell.onSelect = nil; cell.onClose = nil
             cell.onDragChanged = nil; cell.onDragEnded = nil; cell.onCancelDrag = nil

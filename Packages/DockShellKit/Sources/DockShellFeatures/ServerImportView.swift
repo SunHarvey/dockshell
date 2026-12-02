@@ -46,10 +46,10 @@ public struct ServerImportView: View {
                             .replacingOccurrences(of: "{ready}", with: String(model.readyCount)))
                         Spacer()
                         Button(l10n.string(.importSelectAll)) {
-                            for index in model.rows.indices { model.rows[index].selected = model.rows[index].issues.isEmpty }
+                            model.setAllRowsSelected(true)
                         }
                         Button(l10n.string(.importSelectNone)) {
-                            for index in model.rows.indices { model.rows[index].selected = false }
+                            model.setAllRowsSelected(false)
                         }
                         Button(l10n.string(.importValidate)) { operation = Task { await model.validateKeys() } }
                     }

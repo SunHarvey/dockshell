@@ -2,52 +2,41 @@ import Darwin
 import DockShellDomain
 import Foundation
 
-/// One sleeping worker services each open local file. File syscalls never run
-/// on MainActor or occupy Swift's cooperative executor, and chunks do not spawn
-/// new threads. The small queue rejects unbounded callers.
-private final class TransferFileWorker: Sendable {
-    /// Every mutable member is protected by condition; work executes only on
-    /// the worker. No owner is retained by the thread, so deinit can wake it.
-    private final class State: @unchecked Sendable {
-        let condition = NSCondition()
-        var jobs: [@Sendable () -> Void] = []
-        var stopped = false
-        func enqueue(_ job: @escaping @Sendable () -> Void) -> Bool {
-            condition.lock(); defer { condition.unlock() }
-            guard !stopped, jobs.count < 8 else { return false }
-            jobs.append(job); condition.signal(); return true
-        }
-        func stop() { condition.lock(); stopped = true; condition.signal(); condition.unlock() }
-        func loop(cleanup: @Sendable () -> Void) {
-            while true {
-                condition.lock()
-                while jobs.isEmpty && !stopped { condition.wait() }
-                if jobs.isEmpty { condition.unlock(); break }
-                let job = jobs.removeFirst()
-                condition.unlock()
-                autoreleasepool(invoking: job)
-            }
-            cleanup()
-        }
-    }
-    private let state = State()
-    init(cleanup: @escaping @Sendable () -> Void) {
-        let state = state
-        Thread.detachNewThread { state.loop(cleanup: cleanup) }
-    }
+/// Serial background I/O per file. Paused downloads can retain their parent
+/// directory without occupying a thread. Admission and stop are ordered by lock.
+private final class TransferFileWorker: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "DockShell.SFTP.file", qos: .utility, autoreleaseFrequency: .workItem)
+    private let lock = NSLock()
+    private let cleanup: @Sendable () -> Void
+    private var pending = 0
+    private var stopped = false
+    init(cleanup: @escaping @Sendable () -> Void) { self.cleanup = cleanup }
     func perform<Value: Sendable>(_ operation: @escaping @Sendable () throws -> Value) async throws -> Value {
         try await withCheckedThrowingContinuation { continuation in
-            guard state.enqueue({
-                do { continuation.resume(returning: try operation()) }
-                catch { continuation.resume(throwing: error) }
-            }) else { continuation.resume(throwing: SFTPTransferError.localIO); return }
+            lock.withLock {
+                guard !stopped, pending < SFTPTransferLimits.requestsPerFile else {
+                    continuation.resume(throwing: SFTPTransferError.localIO)
+                    return
+                }
+                pending += 1
+                queue.async { [self] in
+                    lock.withLock { pending -= 1 }
+                    continuation.resume(with: Result { try operation() })
+                }
+            }
         }
     }
-    func stop() { state.stop() }
-    deinit { state.stop() }
+    func stop() {
+        lock.withLock {
+            guard !stopped else { return }
+            stopped = true
+            queue.async(execute: cleanup)
+        }
+    }
+    deinit { stop() }
 }
 
-private enum TransferPOSIX {
+enum TransferPOSIX {
     static func error(_ value: Int32 = errno) -> SFTPTransferError {
         switch value {
         case EACCES, EPERM, EROFS: .localPermission
@@ -111,6 +100,16 @@ private actor SystemTransferSource: SFTPTransferSource {
             return try TransferPOSIX.metadata(info)
         }
     }
+    func seek(to offset: UInt64) async throws {
+        guard let position = Int64(exactly: offset) else { throw SFTPTransferError.invalidPath }
+        let state = state
+        try await worker.perform {
+            var info = stat()
+            guard fstat(state.descriptor, &info) == 0 else { throw TransferPOSIX.error() }
+            guard position <= info.st_size else { throw SFTPTransferError.sourceChanged }
+            state.offset = position
+        }
+    }
     func read(maxBytes: Int) async throws -> Data? {
         guard (1...65_536).contains(maxBytes) else { throw SFTPTransferError.invalidPath }
         let state = state
@@ -146,6 +145,15 @@ private final class TransferDestinationState: @unchecked Sendable {
     var ownsTemporary = false
     var committed = false
     var readyForCommit = false
+    var suspendedMetadata: SFTPTransferLocalMetadata?
+    func ownedStaging() throws -> stat {
+        var info = stat()
+        guard ownsTemporary, directory >= 0,
+              fstatat(directory, temporaryName, &info, AT_SYMLINK_NOFOLLOW) == 0,
+              info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+              info.st_dev == device, info.st_ino == inode else { throw SFTPTransferError.destinationChanged }
+        return info
+    }
     func inspect() throws -> SFTPTransferLocalMetadata? {
         guard directory >= 0 else { throw SFTPTransferError.localIO }
         var info = stat()
@@ -155,19 +163,21 @@ private final class TransferDestinationState: @unchecked Sendable {
         return try TransferPOSIX.metadata(info)
     }
     func discard() -> Bool {
-        if descriptor >= 0 { Darwin.close(descriptor); descriptor = -1 }
+        defer { if descriptor >= 0 { Darwin.close(descriptor); descriptor = -1 } }
         guard ownsTemporary, directory >= 0 else { return true }
         var info = stat()
         let result = temporaryName.withCString { fstatat(directory, $0, &info, AT_SYMLINK_NOFOLLOW) }
         if result < 0, errno == ENOENT { ownsTemporary = false; return true }
         guard result == 0, info.st_ino == inode, info.st_dev == device else { return false }
+        if let suspendedMetadata, (try? TransferPOSIX.metadata(info)) != suspendedMetadata { return false }
         let removed = temporaryName.withCString { unlinkat(directory, $0, 0) } == 0
         if removed { ownsTemporary = false }
         return removed
     }
-    func cleanup() {
-        _ = discard()
+    @discardableResult func cleanup() -> Bool {
+        let removed = discard()
         if directory >= 0 { Darwin.close(directory); directory = -1 }
+        return removed
     }
 }
 
@@ -208,15 +218,72 @@ private actor SystemTransferDestination: SFTPTransferDestination {
             }
         }
     }
+    func suspend(at offset: UInt64) async throws -> SFTPTransferLocalMetadata {
+        guard let prefix = Int64(exactly: offset) else { throw SFTPTransferError.invalidPath }
+        let state = state
+        return try await worker.perform {
+            let staging = try state.ownedStaging()
+            guard state.descriptor >= 0, staging.st_size >= prefix else { throw SFTPTransferError.destinationChanged }
+            // A later range may have landed before a missing one. Only retain
+            // bytes known to be contiguous and durable when this call returns.
+            if staging.st_size != prefix, ftruncate(state.descriptor, prefix) != 0 { throw TransferPOSIX.error() }
+            guard fsync(state.descriptor) == 0 else { throw TransferPOSIX.error() }
+            let snapshot = try TransferPOSIX.metadata(state.ownedStaging())
+            guard snapshot.size == offset else { throw SFTPTransferError.destinationChanged }
+            state.suspendedMetadata = snapshot
+            let fd = state.descriptor
+            state.descriptor = -1
+            guard Darwin.close(fd) == 0 else { throw TransferPOSIX.error() }
+            return snapshot
+        }
+    }
+    func readForResume(offset: UInt64, maximumBytes: Int) async throws -> Data {
+        guard (1...65_536).contains(maximumBytes), offset <= UInt64(Int64.max) - UInt64(maximumBytes) else {
+            throw SFTPTransferError.invalidPath
+        }
+        let state = state
+        return try await worker.perform {
+            _ = try state.ownedStaging()
+            guard state.descriptor >= 0 else { throw SFTPTransferError.localIO }
+            var data = Data(count: maximumBytes)
+            try data.withUnsafeMutableBytes { buffer in
+                var read = 0
+                while read < maximumBytes {
+                    let count = pread(state.descriptor, buffer.baseAddress!.advanced(by: read),
+                                      maximumBytes - read, off_t(offset) + off_t(read))
+                    if count < 0, errno == EINTR { continue }
+                    guard count >= 0 else { throw TransferPOSIX.error() }
+                    guard count > 0 else { throw SFTPTransferError.destinationChanged }
+                    read += count
+                }
+            }
+            return data
+        }
+    }
+    func validateResume(at offset: UInt64, expected: SFTPTransferLocalMetadata) async throws {
+        let state = state
+        try await worker.perform {
+            guard state.descriptor < 0, expected == state.suspendedMetadata, expected.size == offset,
+                  try TransferPOSIX.metadata(state.ownedStaging()) == expected else {
+                throw SFTPTransferError.destinationChanged
+            }
+            let fd = openat(state.directory, state.temporaryName, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else { throw TransferPOSIX.error() }
+            var actual = stat()
+            guard fstat(fd, &actual) == 0, (try? TransferPOSIX.metadata(actual)) == expected else {
+                Darwin.close(fd)
+                throw SFTPTransferError.destinationChanged
+            }
+            state.descriptor = fd
+            state.suspendedMetadata = nil
+        }
+    }
     func commit(replacing expected: SFTPTransferLocalMetadata?) async throws {
         let state = state
         try await worker.perform {
             guard state.ownsTemporary, !state.committed else { throw SFTPTransferError.localIO }
             guard state.descriptor >= 0 || state.readyForCommit else { throw SFTPTransferError.localIO }
-            var staging = stat()
-            let staged = state.temporaryName.withCString { fstatat(state.directory, $0, &staging, AT_SYMLINK_NOFOLLOW) }
-            guard staged == 0, staging.st_dev == state.device, staging.st_ino == state.inode,
-                  staging.st_mode & S_IFMT == S_IFREG else { throw SFTPTransferError.destinationChanged }
+            _ = try state.ownedStaging()
             let current = try state.inspect()
             if expected == nil, current != nil { throw SFTPTransferError.destinationExists }
             guard current == expected, current?.isRegular != false else { throw SFTPTransferError.destinationChanged }
@@ -245,7 +312,7 @@ private actor SystemTransferDestination: SFTPTransferDestination {
         if let discardTask { return await discardTask.value }
         let state = state, worker = worker
         let task = Task {
-            let cleaned = (try? await worker.perform { let result = state.discard(); state.cleanup(); return result }) ?? false
+            let cleaned = (try? await worker.perform { state.cleanup() }) ?? false
             worker.stop()
             return cleaned
         }
@@ -257,7 +324,27 @@ private actor SystemTransferDestination: SFTPTransferDestination {
 /// System-only file access for transfer sources and atomic local destinations.
 /// Local symlinks and special files are not opened as transfer content.
 public struct SystemSFTPTransferLocalFiles: SFTPTransferLocalFiles {
-    public init() {}
+    private let folder: SFTPTransferFolderScope?
+    public init() { folder = nil }
+    private init(folder: SFTPTransferFolderScope) { self.folder = folder }
+
+    public func folderScope(for rootURL: URL) async throws -> any SFTPTransferLocalFiles {
+        let scope = try await SFTPTransferFolderScope.perform { try SFTPTransferFolderScope(rootURL) }
+        return Self(folder: scope)
+    }
+    public func listDirectory(_ url: URL) async throws -> [SFTPTransferLocalEntry] {
+        try await SFTPTransferFolderScope.perform {
+            let scope = try folder ?? SFTPTransferFolderScope(url)
+            return try scope.list(url)
+        }
+    }
+    public func createDirectory(_ url: URL, numbered: Bool) async throws -> URL {
+        try await SFTPTransferFolderScope.perform {
+            let scope = try folder ?? SFTPTransferFolderScope(url)
+            return try scope.create(url, numbered: numbered)
+        }
+    }
+
     public func openSource(_ url: URL) async throws -> any SFTPTransferSource {
         try TransferPOSIX.validate(url)
         let state = TransferSourceState()
@@ -266,7 +353,15 @@ public struct SystemSFTPTransferLocalFiles: SFTPTransferLocalFiles {
         let ownedWorker = TransferFileWorker { state.close() }
         do {
             try await ownedWorker.perform {
-                state.descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+                let flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
+                if let folder {
+                    let directory = try folder.openDirectory(url.deletingLastPathComponent())
+                    defer { Darwin.close(directory) }
+                    state.descriptor = openat(directory, url.lastPathComponent, flags)
+                    guard state.descriptor >= 0 else { throw TransferPOSIX.error() }
+                } else {
+                    state.descriptor = Darwin.open(url.path, flags)
+                }
                 guard state.descriptor >= 0 else { throw TransferPOSIX.error() }
                 var info = stat()
                 guard fstat(state.descriptor, &info) == 0 else { throw TransferPOSIX.error() }
@@ -282,10 +377,12 @@ public struct SystemSFTPTransferLocalFiles: SFTPTransferLocalFiles {
         let worker = TransferFileWorker { state.cleanup() }
         do {
             let pair = try await worker.perform {
-                let (directory, parent) = try TransferPOSIX.openDirectory(url.deletingLastPathComponent())
+                let requestedParent = url.deletingLastPathComponent()
+                let (directory, parent) = try folder.map { (try $0.openDirectory(requestedParent), requestedParent) }
+                    ?? TransferPOSIX.openDirectory(requestedParent)
                 state.directory = directory; state.parent = parent; state.name = url.lastPathComponent
                 state.descriptor = state.temporaryName.withCString {
-                    openat(directory, $0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+                    openat(directory, $0, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
                 }
                 guard state.descriptor >= 0 else { throw TransferPOSIX.error() }
                 state.ownsTemporary = true
@@ -298,10 +395,8 @@ public struct SystemSFTPTransferLocalFiles: SFTPTransferLocalFiles {
             return SystemTransferDestination(state: state, worker: worker, destination: pair.0, temporary: pair.1)
         } catch {
             let result = try? await worker.perform {
-                let cleaned = state.discard()
                 let path = state.parent.appendingPathComponent(state.temporaryName)
-                state.cleanup()
-                return (cleaned, path)
+                return (state.cleanup(), path)
             }
             worker.stop()
             if let result, !result.0 {

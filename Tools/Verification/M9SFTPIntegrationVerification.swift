@@ -1,5 +1,7 @@
 import CryptoKit
+import Combine
 import Darwin
+import DockShellApplication
 import DockShellDomain
 import DockShellInfrastructure
 import DockShellFeatures
@@ -50,6 +52,14 @@ enum M9SFTPIntegrationVerification {
             let endpoint = try SSHHostEndpoint(host: "127.0.0.1", port: server.port)
             let store = OpenSSHHostKeyStore(url: root.appendingPathComponent("known_hosts"))
             let bookmarks = PrivateKeyBookmarks()
+            if ProcessInfo.processInfo.environment["DOCKSHELL_SFTP_LARGE_TEST"] == "1" {
+                stage = "5 GiB interrupted transfers"
+                let profile = try await profile(key: plain, endpoint: endpoint, bookmarks: bookmarks)
+                try await verifyResume(profile: profile, root: root, remoteDirectory: remoteDirectory,
+                                       store: store, expectedHost: expectedHost, helperURL: helperURL, large: true)
+                await server.process.close()
+                return
+            }
             stage = "host rejection before credentials"
             try await verifyHostRejection(endpoint: endpoint, expectedHost: expectedHost,
                                           helperURL: helperURL, root: root)
@@ -68,12 +78,24 @@ enum M9SFTPIntegrationVerification {
                                 directory: client.canonicalPath(RemotePath(".")), root: root)
                         }
                     }
+                    if key == plain {
+                        stage = "recursive SFTP transfers"
+                        try await within(seconds: 30) {
+                            try await verifyFolderTransfers(client, root: root, remoteDirectory: remoteDirectory)
+                        }
+                    }
                     let counts = await interaction.counts()
                     try check(counts.password == 0 && counts.passphrase == 0,
                               "A plain SFTP key requested a fallback secret")
                 } catch { await client.shutdown(); throw error }
                 await client.shutdown()
                 if key == plain {
+                    stage = "parallel file queue"
+                    try await verifyParallelQueue(profile: profile, root: root, remoteDirectory: remoteDirectory,
+                                                  store: store, expectedHost: expectedHost, helperURL: helperURL)
+                    stage = "interrupted uploads and downloads"
+                    try await verifyResume(profile: profile, root: root, remoteDirectory: remoteDirectory,
+                                           store: store, expectedHost: expectedHost, helperURL: helperURL, large: false)
                     stage = "read-only directory browser"
                     try await verifyBrowser(profile: profile, directory: remoteDirectory, store: store,
                                             expectedHost: expectedHost, helperURL: helperURL)
@@ -136,6 +158,75 @@ enum M9SFTPIntegrationVerification {
         print("PASS M9 file protocol: 1 MiB SHA-256 binary roundtrip, exact special filenames, empty file, exclusive create, directory metadata and negotiated rename")
         print("PASS M9 SFTP lifecycle: trust-before-secret, invalid subsystem rejected after SSH auth, cancelled blocked request and independent surviving session")
         print("M9 scope: real password SFTP authentication is not exercised by this unprivileged public-key fixture")
+    }
+
+    private static func verifyResume(profile: ServerProfile, root: URL, remoteDirectory: URL,
+                                     store: OpenSSHHostKeyStore, expectedHost: SSHHostKey,
+                                     helperURL: URL, large: Bool) async throws {
+        try await SFTPResumeVerification.run(root: root, remoteDirectory: remoteDirectory, large: large) {
+            let proxy = try await M9SFTPProxy.start(port: profile.port)
+            do {
+                var viaRelay = profile
+                viaRelay.port = proxy.port
+                let client = try await connect(viaRelay, store: store,
+                    interaction: M9SFTPInteraction(expectedHost: expectedHost, passphrase: Data()),
+                    credentials: M9SFTPCredentials(), expectedHost: expectedHost, helperURL: helperURL)
+                return SFTPResumeVerification.Connection(client: client, disconnect: { await proxy.close() })
+            } catch {
+                await proxy.close()
+                throw error
+            }
+        }
+    }
+
+    @MainActor
+    private static func verifyParallelQueue(profile: ServerProfile, root: URL, remoteDirectory: URL,
+                                            store: OpenSSHHostKeyStore, expectedHost: SSHHostKey,
+                                            helperURL: URL) async throws {
+        let local = root.appendingPathComponent("parallel-local")
+        let remote = remoteDirectory.appendingPathComponent("parallel-remote")
+        for dir in [local, remote] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false) }
+        // Each file spans several windows on the shared transfer connection.
+        let windowBytes = SFTPTransferLimits.requestsPerFile * 32_768
+        let first = Data(repeating: 0x21, count: 3 * windowBytes + 5)
+        let second = Data(repeating: 0x95, count: 2 * windowBytes + 35)
+        try first.write(to: local.appendingPathComponent("first.bin"))
+        try second.write(to: local.appendingPathComponent("second.bin"))
+        try second.write(to: remote.appendingPathComponent("seed.bin"))
+        let directory = try RemotePath(canonical(remote))
+        func job(_ direction: SFTPTransferDirection, _ localName: String, _ remoteName: String) throws -> SFTPTransferRequest {
+            SFTPTransferRequest(direction: direction, localURL: local.appendingPathComponent(localName),
+                                remotePath: try directory.appending(remoteName))
+        }
+        let requests = try [job(.upload, "first.bin", "shared.bin"), job(.download, "copy.bin", "seed.bin"),
+                            job(.upload, "first.bin", "separate.bin"), job(.upload, "second.bin", "shared.bin"),
+                            job(.download, "copy.bin", "seed.bin"), job(.download, "result.bin", "shared.bin")]
+        let prompts = SSHConnectionPrompts()
+        let factory = OpenSSHSFTPClientFactory(credentials: M9SFTPCredentials(), hostKeys: store,
+            scanner: M9SFTPScanner(key: expectedHost), interaction: prompts, helperURL: helperURL)
+        let queue = SFTPTransfersViewModel(factory: factory,
+            engine: SFTPFileTransferEngine(localFiles: SystemSFTPTransferLocalFiles()), prompts: prompts)
+        var peak = 0
+        let observation = queue.$jobs.sink { jobs in peak = max(peak, jobs.filter { $0.phase == .running }.count) }
+        defer { observation.cancel() }
+        queue.enqueue(requests, profile: profile)
+        do {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(25))
+            while queue.hasUnfinished {
+                try check(!queue.isPaused && ContinuousClock.now < deadline, "Concurrent loopback queue paused or timed out")
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            try check(peak == 3 && queue.jobs.allSatisfy { $0.phase == .completed },
+                      "The loopback queue did not run three transfers to completion")
+            try check(try Data(contentsOf: remote.appendingPathComponent("shared.bin")) == second &&
+                      Data(contentsOf: remote.appendingPathComponent("separate.bin")) == first &&
+                      Data(contentsOf: local.appendingPathComponent("result.bin")) == second &&
+                      Data(contentsOf: local.appendingPathComponent("copy.bin")) == second &&
+                      Data(contentsOf: local.appendingPathComponent("copy (1).bin")) == second,
+                      "Concurrent upload ordering, read-after-write, or numbered download contents changed")
+        } catch { await queue.shutdown(); throw error }
+        await queue.shutdown()
+        print("PASS parallel SFTP queue: three mixed file transfers over loopback, ordered overwrites, read-after-write and numbered downloads")
     }
 
     private static func verifyFiles(_ client: any SFTPClient, remoteDirectory: URL) async throws {
@@ -437,6 +528,7 @@ enum M9SFTPIntegrationVerification {
 
     private static func sanitized(_ error: any Error) -> String {
         if let failure = error as? M9SFTPIntegrationFailure { return failure.description }
+        if let failure = error as? SFTPTransferFailure { return String(describing: failure.reason) }
         if let failure = error as? SFTPError { return String(describing: failure) }
         if let failure = error as? SSHConnectionError { return String(describing: failure) }
         if let failure = error as? HostTrustError { return String(describing: failure) }
@@ -445,7 +537,7 @@ enum M9SFTPIntegrationVerification {
         return String(reflecting: type(of: error))
     }
 
-    private static func check(_ condition: Bool, _ message: String) throws {
+    static func check(_ condition: Bool, _ message: String) throws {
         guard condition else { throw M9SFTPIntegrationFailure(description: message) }
     }
 }

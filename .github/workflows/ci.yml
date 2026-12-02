@@ -55,6 +55,11 @@ jobs:
         run: |
           set -euo pipefail
           sh Scripts/test.sh 2>&1 | tee Build/ci-logs/tests.txt
+          export DOCKSHELL_ROOT="$GITHUB_WORKSPACE"
+          . Scripts/common.sh
+          bin_path=$(swift_build -c debug --show-bin-path)
+          test -x "$bin_path/dockshell-verify"
+          printf 'DOCKSHELL_TEST_BIN_PATH=%s\n' "$bin_path" >> "$GITHUB_ENV"
 
       - name: Verify live terminal settings and real vim
         run: |

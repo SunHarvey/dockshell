@@ -58,7 +58,15 @@ public struct SFTPDirectoryEntry: Equatable, Sendable {
 public struct SFTPHandle: Hashable, Sendable {
     public let sessionID: UUID
     public let bytes: Data
-    public init(sessionID: UUID, bytes: Data) { self.sessionID = sessionID; self.bytes = bytes }
+    private let generation: UInt64
+    public init(sessionID: UUID, bytes: Data) {
+        self.init(sessionID: sessionID, bytes: bytes, generation: 0)
+    }
+    package init(sessionID: UUID, bytes: Data, generation: UInt64) {
+        self.sessionID = sessionID
+        self.bytes = bytes
+        self.generation = generation
+    }
 }
 
 public struct SFTPOpenOptions: OptionSet, Sendable {
@@ -79,10 +87,13 @@ public struct SFTPCapabilities: Equatable, Sendable {
     public let supportsAtomicRename: Bool
     public let maximumReadBytes: Int
     public let maximumWriteBytes: Int
+    public let maximumOpenHandles: Int
     public init(version: UInt32 = 3, supportsAtomicRename: Bool,
-                maximumReadBytes: Int = 32_768, maximumWriteBytes: Int = 32_768) {
+                maximumReadBytes: Int = 32_768, maximumWriteBytes: Int = 32_768,
+                maximumOpenHandles: Int = 16) {
         self.version = version; self.supportsAtomicRename = supportsAtomicRename
         self.maximumReadBytes = maximumReadBytes; self.maximumWriteBytes = maximumWriteBytes
+        self.maximumOpenHandles = maximumOpenHandles
     }
 }
 

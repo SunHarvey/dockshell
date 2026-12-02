@@ -104,7 +104,7 @@ enum M2Verification {
         var profile = state.snapshot.profiles[0]
         guard let firstID = profile.authentication.credentialID else { throw M2Failure(description: "Missing credential reference") }
         try check(await credentials.read(id: firstID) == Data(firstSecret.utf8), "Secret did not reach credential store")
-        try await verifySearch(service: service)
+        try await verifySearch(service: service, groupID: groupID)
         var edit = ServerDraft(profile: profile)
         edit.name = "重命名🙂"
         state = try await service.save(edit)
@@ -219,11 +219,15 @@ enum M2Verification {
     }
 
     @MainActor
-    private static func verifySearch(service: WorkspaceService) async throws {
+    private static func verifySearch(service: WorkspaceService, groupID: UUID) async throws {
         let model = WorkspaceViewModel(service: service)
         await model.load()
         model.searchText = "生产分组"
         try check(model.filteredProfiles.count == 1, "Search did not include group names")
+        try await model.saveGroup(id: groupID, name: "Renamed")
+        try check(model.filteredProfiles.isEmpty, "Search retained an outdated group match after rename")
+        try await model.saveGroup(id: groupID, name: "生产分组")
+        try check(model.filteredProfiles.count == 1, "Search retained an empty result after group restoration")
         model.searchText = "tester"
         try check(model.filteredProfiles.count == 1, "Search did not include username")
         model.scope = .ungrouped

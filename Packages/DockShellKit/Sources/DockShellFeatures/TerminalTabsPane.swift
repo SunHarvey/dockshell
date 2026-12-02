@@ -45,15 +45,16 @@ private struct TerminalTabBody: View {
     let tab: TerminalWorkspaceTab
     let settings: TerminalSettingsViewModel
     let l10n: L10n
+    var manyTabs = false
     let onFocus: () -> Void
 
     var body: some View {
         switch tab.content {
         case .ssh(let session):
             SSHSessionPane(controller: session.controller, prompts: session.prompts,
-                           settings: settings, l10n: l10n, onFocus: onFocus)
+                           settings: settings, l10n: l10n, manyTabs: manyTabs, onFocus: onFocus)
         case .local(let controller):
-            LocalTerminalPane(controller: controller, settings: settings, l10n: l10n, onFocus: onFocus)
+            LocalTerminalPane(controller: controller, settings: settings, l10n: l10n, manyTabs: manyTabs, onFocus: onFocus)
         }
     }
 }
@@ -264,7 +265,7 @@ private struct TerminalPaneTabStrip: View {
 private final class NativeTerminalPaneView: NSView {
     let session: TerminalWorkspaceTab
     let bodyHost: NSHostingView<TerminalTabBody>
-    private let tabHost: NSHostingView<TerminalPaneTabStrip>
+    private var tabHost: NSHostingView<TerminalPaneTabStrip>?
     private var showsTab = false
     private var activeInGrid = false
 
@@ -273,26 +274,32 @@ private final class NativeTerminalPaneView: NSView {
         self.session = session
         bodyHost = NSHostingView(rootView: TerminalTabBody(tab: session, settings: settings, l10n: l10n,
             onFocus: { [weak model] in model?.activatePane(id: session.id) }))
-        tabHost = NSHostingView(rootView: TerminalPaneTabStrip(tab: session, model: model, l10n: l10n))
         super.init(frame: NSRect(x: 0, y: 0, width: 640, height: 400))
         identifier = NSUserInterfaceItemIdentifier("dockshell.terminal-pane." + session.id.uuidString)
         bodyHost.identifier = NSUserInterfaceItemIdentifier("dockshell.terminal-body." + session.id.uuidString)
-        bodyHost.sizingOptions = []; tabHost.sizingOptions = []
-        tabHost.isHidden = true
+        bodyHost.sizingOptions = []
         wantsLayer = true
-        addSubview(bodyHost); addSubview(tabHost)
+        addSubview(bodyHost)
     }
     required init?(coder: NSCoder) { nil }
     override var isFlipped: Bool { true }
 
-    func present(inGrid: Bool, isActive: Bool) {
+    func present(inGrid: Bool, isActive: Bool, model: TerminalTabsViewModel, l10n: L10n) {
         if showsTab != inGrid {
             showsTab = inGrid
-            tabHost.isHidden = !inGrid
+            if inGrid && tabHost == nil {
+                let host = NSHostingView(rootView: TerminalPaneTabStrip(tab: session, model: model, l10n: l10n))
+                host.sizingOptions = []
+                addSubview(host)
+                tabHost = host
+            }
+            tabHost?.isHidden = !inGrid
             needsLayout = true
         }
-        activeInGrid = inGrid && isActive
-        updateBorder()
+        if activeInGrid != (inGrid && isActive) {
+            activeInGrid = inGrid && isActive
+            updateBorder()
+        }
     }
 
     override func resizeSubviews(withOldSize oldSize: NSSize) {
@@ -305,9 +312,9 @@ private final class NativeTerminalPaneView: NSView {
         let tabHeight: CGFloat = showsTab ? min(TerminalTabBarRepresentable.preferredHeight, bounds.height) : 0
         let tabFrame = NSRect(x: 0, y: 0, width: bounds.width, height: tabHeight)
         let bodyFrame = NSRect(x: 0, y: tabHeight, width: bounds.width, height: max(0, bounds.height - tabHeight))
-        if tabHost.frame != tabFrame { tabHost.frame = tabFrame }
+        if let tabHost, tabHost.frame != tabFrame { tabHost.frame = tabFrame }
         if bodyHost.frame != bodyFrame { bodyHost.frame = bodyFrame }
-        tabHost.layoutSubtreeIfNeeded(); bodyHost.layoutSubtreeIfNeeded()
+        tabHost?.layoutSubtreeIfNeeded(); bodyHost.layoutSubtreeIfNeeded()
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -370,6 +377,7 @@ private final class PersistentTerminalGridView: NSView {
     func update(ids: [UUID], sessions: [TerminalWorkspaceTab], selectedID nextID: UUID?, arrangement nextArrangement: TerminalArrangement,
                 model: TerminalTabsViewModel, settings: TerminalSettingsViewModel, l10n: L10n) {
         let changed = selectedID != nextID || arrangement != nextArrangement || order != ids
+        guard changed else { return }
         if selectedID != nextID {
             focusTask?.cancel(); focusTask = nil
             let target = nextID.flatMap { panes[$0]?.bodyHost }
@@ -391,12 +399,15 @@ private final class PersistentTerminalGridView: NSView {
             }
             // Automatic focus belongs to the workspace model, including its batch
             // composer policy. Geometry updates must not override that decision.
-            panes[session.id]?.present(inGrid: nextArrangement != .tabs, isActive: session.id == nextID)
+            if let pane = panes[session.id], pane.bodyHost.rootView.manyTabs != (ids.count >= 4) {
+                pane.bodyHost.rootView.manyTabs = ids.count >= 4
+            }
+            panes[session.id]?.present(inGrid: nextArrangement != .tabs, isActive: session.id == nextID, model: model, l10n: l10n)
             panes[session.id]?.isHidden = nextArrangement == .tabs && session.id != nextID
         }
         order = ids; selectedID = nextID; arrangement = nextArrangement
         needsLayout = true
-        if changed { restoreSelectionFocus() }
+        restoreSelectionFocus()
     }
 
     override func layout() {

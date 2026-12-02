@@ -1,6 +1,10 @@
 import AppKit
 import DockShellDomain
+#if DEBUG
+@testable import DockShellFeatures
+#else
 import DockShellFeatures
+#endif
 import Foundation
 import SwiftUI
 
@@ -132,10 +136,10 @@ private final class M92UIFixture {
     let profile: ServerProfile
     let root: NSHostingView<SFTPBrowserPane>
     let window: NSWindow
-    init(mode: M92UIEngine.Mode, password: Bool, l10n: L10n) {
+    init(mode: M92UIEngine.Mode, password: Bool, l10n: L10n, engine: (any SFTPFileTransferring)? = nil) {
         let prompts = SSHConnectionPrompts()
         queue = SFTPTransfersViewModel(factory: M92UIFactory(prompts: password ? prompts : nil),
-            engine: M92UIEngine(mode: mode), prompts: prompts)
+            engine: engine ?? M92UIEngine(mode: mode), prompts: prompts)
         browser = SFTPBrowserViewModel(factory: M92UIFactory(prompts: nil), prompts: SSHConnectionPrompts(), transfers: queue)
         profile = ServerProfile(name: "M9.2 UI", host: "transfer-ui.invalid", username: "fixture",
                                  authentication: .password(credentialID: nil))
@@ -178,8 +182,12 @@ enum M92TransferUIVerification {
             didFinishLaunching = true
         }
         usedNativeFallback = false
+        #if DEBUG
+        try await folderSelection(l10n: l10n)
+        #endif
         try await conflict(l10n: l10n)
         try await authenticationAndCancel(l10n: l10n)
+        try await filePauseAndResume(l10n: l10n)
         try await warning(l10n: l10n)
         print("PASS M9.2 native transfer UI: compact/wide queue, scrollable conflict forms and separate authentication")
         print("PASS M9.2 native transfer warnings: uncertain destinations and temporary paths are retained; rendered warning layouts captured for review")
@@ -189,6 +197,33 @@ enum M92TransferUIVerification {
             print("PASS M9.2 public accessibility actions: conflict Skip and running-task Cancel reached their intended jobs")
         }
     }
+
+    #if DEBUG
+    private static func folderSelection(l10n: L10n) async throws {
+        let picker = SFTPTransferSelectionControls.uploadPanel(l10n: l10n)
+        try check(picker.canChooseFiles && picker.canChooseDirectories && picker.allowsMultipleSelection,
+                  "The existing Upload picker must allow a mixed file and folder selection")
+        let fm = FileManager.default
+        let temp = fm.temporaryDirectory.appendingPathComponent("dockshell-picker-" + UUID().uuidString)
+        try fm.createDirectory(at: temp, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: temp) }
+        let file = temp.appendingPathComponent("one.txt")
+        let folder = temp.appendingPathComponent("folder", isDirectory: false)
+        try Data().write(to: file)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        let path = try RemotePath("/fixture")
+        let uploads = try await SFTPTransferSelectionControls.uploadRequests([file, folder], to: path)
+        try check(uploads.map(\.isDirectory) == [false, true] && uploads.map(\.remotePath.utf8String) == ["/fixture/one.txt", "/fixture/folder"],
+                  "An upload selection must capture the actual item types and the remote destination")
+        let entries = [("one.txt", UInt32(0o100600)), ("folder", 0o040700)].map { name, mode in
+            SFTPBrowserEntry(SFTPDirectoryEntry(name: Data(name.utf8), attributes: SFTPFileAttributes(permissions: mode)))
+        }
+        let downloads = try SFTPTransferSelectionControls.downloadRequests(entries, from: path, to: temp)
+        try check(downloads.map(\.isDirectory) == [false, true] && downloads.map(\.localURL.lastPathComponent) == ["one.txt", "folder"],
+                  "The existing Download action must queue a mixed selection with its destination names")
+        print("PASS native SFTP selection: files and folders share the Upload picker and Download action")
+    }
+    #endif
 
     private static func conflict(l10n: L10n) async throws {
         let fixture = M92UIFixture(mode: .conflict(false), password: false, l10n: l10n)
@@ -286,6 +321,35 @@ enum M92TransferUIVerification {
             }
             try await wait("Cancelling through the UI did not finish the transfer") { fixture.queue.jobs.first?.phase == .cancelled }
             try check(fixture.browser.phase == .ready, "Canceling a transfer disconnected the directory browser")
+            await fixture.close()
+        } catch { await fixture.close(); throw error }
+    }
+
+    private static func filePauseAndResume(l10n: L10n) async throws {
+        let fixture = M92UIFixture(mode: .untilCancelled, password: false, l10n: l10n, engine: M92ResumableQueueEngine())
+        do {
+            try await ready(fixture)
+            let id = try fixture.enqueue()
+            try await wait("Running file speed and ETA did not reach the hosted panel") {
+                fixture.root.layoutSubtreeIfNeeded()
+                return fixture.queue.jobs.first?.remainingSeconds != nil
+            }
+            scrollToEnd(fixture.root)
+            if let button = control("dockshell.sftp.transfer.pause." + id.uuidString, title: l10n.string(.transferPauseFile), in: fixture.root) {
+                try check(button.accessibilityPerformPress(), "Pause did not reach its file")
+            } else {
+                usedNativeFallback = true
+                fixture.queue.pause(id: id)
+            }
+            try await wait("Paused file did not preserve its checkpoint") { fixture.queue.jobs.first?.phase == .paused }
+            fixture.root.layoutSubtreeIfNeeded()
+            if let button = control("dockshell.sftp.transfer.continue." + id.uuidString, title: l10n.string(.transferResumeFile), in: fixture.root) {
+                try check(button.accessibilityPerformPress(), "Resume did not reach its paused file")
+            } else {
+                usedNativeFallback = true
+                fixture.queue.resume(id: id)
+            }
+            try await wait("Resuming a file from its row did not finish the selected transfer") { fixture.queue.jobs.first?.phase == .completed }
             await fixture.close()
         } catch { await fixture.close(); throw error }
     }

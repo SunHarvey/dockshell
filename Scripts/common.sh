@@ -34,3 +34,14 @@ build_verifier() {
     check_configuration "$1"
     swift_build -c "$1" --product dockshell-verify
 }
+
+prepare_verification() {
+    if [ -n "${DOCKSHELL_TEST_BIN_PATH:-}" ]; then
+        bin_path=$DOCKSHELL_TEST_BIN_PATH
+        test -x "$bin_path/dockshell-verify"
+    else
+        sh "$DOCKSHELL_ROOT/Scripts/build.sh" "$1"
+        build_verifier "$1"
+        bin_path=$(swift_build -c "$1" --show-bin-path)
+    fi
+}
