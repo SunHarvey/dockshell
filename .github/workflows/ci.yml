@@ -62,7 +62,10 @@ jobs:
           exec "$SIL_FRONTEND" "$@"
           BASH
           chmod 755 "$RUNNER_TEMP/trace-swift-frontend"
-          swift_build -c debug --product DockShell -Xswiftc -disable-batch-mode -Xswiftc -driver-use-frontend-path -Xswiftc "$RUNNER_TEMP/trace-swift-frontend" > Build/ci-logs/compiler.txt 2>&1 &
+          (
+            swift_build -c debug --product DockShell -Xswiftc -disable-batch-mode -Xswiftc -driver-use-frontend-path -Xswiftc "$RUNNER_TEMP/trace-swift-frontend"
+            sh Scripts/test.sh debug
+          ) > Build/ci-logs/compiler.txt 2>&1 &
           build_pid=$!
           python3 -u - "$build_pid" <<'PYTHON' &
           import os, shlex, signal, subprocess, sys, time
@@ -79,7 +82,7 @@ jobs:
                   if len(fields) < 4:
                       continue
                   pid, elapsed, cpu, command = fields
-                  if ' -frontend -c ' not in command or 'swift-frontend' not in command or '/.build/app/' not in command:
+                  if 'swift-frontend' not in command or ' -frontend ' not in command or '/.build/app/' not in command:
                       continue
                   try:
                       args = shlex.split(command)
@@ -89,7 +92,7 @@ jobs:
                   module = args[args.index('-module-name') + 1] if '-module-name' in args else ''
                   cpu_seconds = sum(float(val) * 60 ** index for index, val in enumerate(reversed(cpu.split(':'))))
                   print(f'{pid} elapsed={elapsed} cpu={cpu} {module} {primary}', flush=True)
-                  if cpu_seconds >= 18 and pid not in sampled:
+                  if cpu_seconds >= 40 and pid not in sampled:
                       sampled.add(pid)
                       sample = f'Build/ci-logs/sample-{pid}.txt'
                       subprocess.run(['/usr/bin/sample', pid, '2', '5', '-file', sample], text=True, check=False)

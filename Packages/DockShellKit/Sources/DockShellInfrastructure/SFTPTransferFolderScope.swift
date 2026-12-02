@@ -105,13 +105,14 @@ final class SFTPTransferFolderScope: @unchecked Sendable {
     func create(_ url: URL, numbered: Bool) throws -> URL {
         let components = try relativeComponents(url)
         if components.count == 1 {
-            return try lock.withLock {
-                guard root < 0, components[0] == selectedName else { throw SFTPTransferError.destinationChanged }
-                let name = try Self.makeDirectory(in: parent, name: selectedName, numbered: numbered)
-                root = try Self.openChild(name, of: parent)
-                rootName = name
-                return parentURL.appendingPathComponent(name, isDirectory: true)
-            }
+            // Swift 6.3.3 stalls in ClosureLifetimeFixup on this throwing lock closure.
+            lock.lock()
+            defer { lock.unlock() }
+            guard root < 0, components[0] == selectedName else { throw SFTPTransferError.destinationChanged }
+            let name = try Self.makeDirectory(in: parent, name: selectedName, numbered: numbered)
+            root = try Self.openChild(name, of: parent)
+            rootName = name
+            return parentURL.appendingPathComponent(name, isDirectory: true)
         }
         let parentURL = url.deletingLastPathComponent()
         let directory = try openDirectory(parentURL)
