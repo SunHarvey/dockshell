@@ -47,7 +47,22 @@ jobs:
       - name: Trace the app build on Xcode 26.6
         run: |
           set -euo pipefail
-          sh Scripts/build.sh debug > Build/ci-logs/compiler.txt 2>&1 &
+          export DOCKSHELL_ROOT="$GITHUB_WORKSPACE"
+          . Scripts/common.sh
+          export SIL_FRONTEND="$(xcrun --find swift-frontend)"
+          cat > "$RUNNER_TEMP/trace-swift-frontend" <<'BASH'
+          #!/bin/bash
+          prev=
+          for arg in "$@"; do
+            if [[ "$prev" = -primary-file && "$arg" = */SFTPTransferFolderScope.swift ]]; then
+              exec "$SIL_FRONTEND" "$@" -Xllvm -sil-print-pass-name 2>"$GITHUB_WORKSPACE/Build/ci-logs/folder-sil.txt"
+            fi
+            prev="$arg"
+          done
+          exec "$SIL_FRONTEND" "$@"
+          BASH
+          chmod 755 "$RUNNER_TEMP/trace-swift-frontend"
+          swift_build -c debug --product DockShell -Xswiftc -disable-batch-mode -Xswiftc -driver-use-frontend-path -Xswiftc "$RUNNER_TEMP/trace-swift-frontend" > Build/ci-logs/compiler.txt 2>&1 &
           build_pid=$!
           python3 -u - "$build_pid" <<'PYTHON' &
           import os, shlex, signal, subprocess, sys, time
@@ -74,7 +89,7 @@ jobs:
                   module = args[args.index('-module-name') + 1] if '-module-name' in args else ''
                   cpu_seconds = sum(float(val) * 60 ** index for index, val in enumerate(reversed(cpu.split(':'))))
                   print(f'{pid} elapsed={elapsed} cpu={cpu} {module} {primary}', flush=True)
-                  if cpu_seconds >= 45 and pid not in sampled:
+                  if cpu_seconds >= 18 and pid not in sampled:
                       sampled.add(pid)
                       sample = f'Build/ci-logs/sample-{pid}.txt'
                       subprocess.run(['/usr/bin/sample', pid, '2', '5', '-file', sample], text=True, check=False)
