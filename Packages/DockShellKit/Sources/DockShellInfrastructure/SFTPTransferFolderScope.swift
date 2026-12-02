@@ -77,10 +77,7 @@ final class SFTPTransferFolderScope: @unchecked Sendable {
                 guard errno == 0 else { throw TransferPOSIX.error() }
                 return entries
             }
-            let name = withUnsafeBytes(of: &entry.pointee.d_name) {
-                String(bytes: $0.prefix(Int(entry.pointee.d_namlen)), encoding: .utf8)
-            }
-            guard let name else { throw SFTPTransferError.invalidPath }
+            guard let name = Self.entryName(entry) else { throw SFTPTransferError.invalidPath }
             if name == "." || name == ".." { continue }
             guard TransferPOSIX.validName(name) else { throw SFTPTransferError.invalidPath }
             guard entries.count < 10_000 else { throw SFTPError.directoryLimit }
@@ -99,6 +96,15 @@ final class SFTPTransferFolderScope: @unchecked Sendable {
             default: kind = .other
             }
             entries.append(SFTPTransferLocalEntry(name: name, kind: kind))
+        }
+    }
+
+    // Keep the byte-buffer closure outside the directory loop. Swift 6.3.3
+    // can stall in closure lifetime analysis when it is declared in the loop.
+    private static func entryName(_ entry: UnsafeMutablePointer<dirent>) -> String? {
+        let length = Int(entry.pointee.d_namlen)
+        return withUnsafeBytes(of: &entry.pointee.d_name) {
+            String(bytes: $0.prefix(length), encoding: .utf8)
         }
     }
 
