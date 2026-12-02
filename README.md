@@ -190,7 +190,7 @@ SwiftUI / AppKit、MVVM 分层、async/await / Actor；协议层通过接口隔�
 | CSV 批量创建 | `sh Scripts/test-csv-import.sh` |
 | SSH / SFTP 隔离集成 | `sh Scripts/test-sftp.sh` |
 
-其他专项与验收边界见 [开发记录](Docs/Development-History.md)。CI 对 main / PR 执行构建与验证；版本标签触发 Release 工作流，标题使用标签本身，DMG 直接附在 Assets。[GitHub Actions 说明](Docs/GitHub-Actions.md)
+CI 会在推送到 `main` 或更新目标为 `main` 的 PR 时编译和验证。预览 DMG 可在手动运行 CI 时勾选生成。推送版本标签会触发 Release 工作流，Release 标题使用标签，DMG 附在 Assets。[GitHub Actions 说明](Docs/GitHub-Actions.md) · [开发记录与验收边界](Docs/Development-History.md)
 
 | 组件 | 版本 / 来源 |
 |---|---|

@@ -1,6 +1,6 @@
 # GitHub Actions 构建与发布
 
-DockShell 的云端流程分为 `CI` 和 `Release`。前者编译、运行默认验证并生成可下载的 arm64 DMG；后者根据版本标签发布普通 Release 或 Pre-release，也支持手动为已有标签创建草稿。应用的 SSH、终端及会话业务代码不依赖 GitHub Actions。
+DockShell 的 `CI` 负责日常编译和验证，预览 DMG 可手动生成。`Release` 根据版本标签验证、打包并发布普通 Release 或 Pre-release，也支持手动为已有标签创建草稿。
 
 当前应用仍是 **ad-hoc 签名、未公证的 0.x 早期开发版本**。标准版本标签发布后会显示为 **Latest**，供仓库首页和最新版本链接使用；这个标记不代表已完成 Apple 公证或全部平台验收。GitHub 提交记录上的 SSH `Verified` 与 macOS 应用签名、公证相互独立。
 
@@ -25,7 +25,7 @@ CI 的基础回归构建一份 Debug 应用与验证工具。通过资源搬迁�
 - 创建或更新目标分支为 `main` 的 Pull Request。
 - 在 GitHub 的 **Actions → CI → Run workflow** 手动运行。
 
-进入 [Actions 页面](https://github.com/SunHarvey/dockshell/actions)，选择一次 `CI` 运行，可展开各步骤查看环境、编译和验证日志。成功运行后，在页面底部的 **Artifacts** 点击名称以 `.dmg` 结尾的安装包即可直接下载，无需解压 ZIP。日志 Artifact 名称以 `ci-logs-arm64-` 开头，保留 7 天。
+进入 Actions 页面，选择一次 `CI` 运行，可展开各步骤查看环境、编译和验证日志。日志 Artifact 名称以 `ci-logs-arm64-` 开头，保留 7 天。[Actions 页面](https://github.com/SunHarvey/dockshell/actions)
 
 默认流程检查发布脚本和 CI 发布参数，再执行：
 
@@ -39,9 +39,11 @@ M9.0 起，CI 在默认回归后单独运行 `sh Scripts/test-sftp.sh`，使用�
 
 v0.3.0 起，CI 与包含对应入口的 Release 标签还运行 `sh Scripts/test-terminal-logging-integration.sh` 和 `sh Scripts/test-batch-commands.sh`，验证日志、独立批量输入、中英文原生操作和隔离本机 shell 执行，日志分别为 `terminal-logging.txt` 与 `batch-commands.txt`；不向个人服务器发送命令。
 
-默认回归后，CI 还会实际构建 Release 预览包与 DMG，检查镜像、映像内应用签名及归档校验值；结果记录在 `dmg-package.txt`，此步骤不创建 Release。
+### 手动生成预览 DMG
 
-只想试用当前提交时，直接下载成功 CI 运行的 DMG 即可，无需创建版本标签或草稿 Release。工作流使用固定版本 `actions/upload-artifact v7.0.2` 的 `archive: false` 上传单个 DMG，Artifact 名称就是实际文件名；此选项支持[原文件下载](https://github.com/actions/upload-artifact/tree/cf430e030ddbb5b0abf93d22962f4752f3646cd9#upload-an-individual-file-unzipped)。
+1. 打开 **Actions → CI → Run workflow**，选择要试用的分支。
+2. 勾选 **Build and upload a preview DMG** 后运行。测试通过后会构建并验证 DMG，打包日志记录在 `dmg-package.txt`。
+3. 在成功运行页面底部的 **Artifacts** 下载 `DockShell-版本号-arm64.dmg`。附件直接提供 DMG 原文件。[GitHub Artifact 下载格式](https://github.com/actions/upload-artifact/tree/cf430e030ddbb5b0abf93d22962f4752f3646cd9#upload-an-individual-file-unzipped)
 
 ## 从 Release 下载 DMG
 
@@ -55,7 +57,7 @@ GitHub 自动生成的 **Source code (zip)** 和 **Source code (tar.gz)** 是源
 
 当前源码的版本号和构建号记录在 [Info.plist](../Packaging/Info.plist)。最新公开版本及安装包见 [最新 Release](https://github.com/SunHarvey/dockshell/releases/latest)。
 
-先推送 `main` 并等待 CI，再下载该次 CI 的 DMG，在 Finder 中检查安装窗口。确认产物后，为同一提交创建与应用版本一致的新标签。以下以已发布的 `v0.4.4` 为例。
+先推送 `main` 并等待 CI 通过。如需在发布前检查安装窗口，可对同一提交手动生成预览 DMG。随后为该提交创建与应用版本一致的新标签。以下以已发布的 `v0.4.4` 为例。
 
 ```sh
 git switch main
@@ -180,7 +182,7 @@ sh Scripts/test-dmg-packaging.sh
 
 | 完整文件 | 职责 |
 |---|---|
-| [ci.yml](../.github/workflows/ci.yml) | 自动编译、默认验证与日志上传 |
+| [ci.yml](../.github/workflows/ci.yml) | 自动编译、验证和上传日志，支持手动生成预览 DMG |
 | [release.yml](../.github/workflows/release.yml) | 标准标签发布 Latest、预览标签发布 Pre-release，或手动选择标签创建草稿 |
 | [ci-release.sh](../Scripts/ci-release.sh) | 标签、版本、架构校验与精确产物整理 |
 | [test-ci-release.sh](../Scripts/test-ci-release.sh) | 临时仓库中的发布参数边界验证 |
