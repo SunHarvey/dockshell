@@ -4625,6 +4625,40 @@
         }
       }
     },
+    "sidebar.hide": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide Server Sidebar"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收起服务器侧栏"
+          }
+        }
+      }
+    },
+    "sidebar.show": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show Server Sidebar"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "展开服务器侧栏"
+          }
+        }
+      }
+    },
     "ssh.actions": {
       "extractionState": "manual",
       "localizations": {

@@ -435,6 +435,8 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case disconnected = "connection.disconnected"
     case ready = "workspace.ready"
     case sidebarAccessibility = "accessibility.servers"
+    case sidebarHide = "sidebar.hide"
+    case sidebarShow = "sidebar.show"
     case markAccessibility = "accessibility.mark"
     case loadErrorTitle = "error.servers.title"
     case loadErrorBody = "error.servers.body"

@@ -29,6 +29,7 @@ public struct WorkspaceView: View {
     private let l10n: L10n
     @ObservedObject private var settings: TerminalSettingsViewModel
     @ObservedObject private var tabs: TerminalTabsViewModel
+    @AppStorage("workspace.sidebar.visible") private var showsSidebar = true
     @ViewState<ServerEditorRoute?> private var editor: ServerEditorRoute?
     @ViewState<GroupEditorRoute?> private var groupEditor: GroupEditorRoute?
     @ViewState<DeletionTarget?> private var deletion: DeletionTarget?
@@ -43,13 +44,28 @@ public struct WorkspaceView: View {
     }
 
     public var body: some View {
-        NavigationSplitView {
-            sidebar.navigationSplitViewColumnWidth(min: 172.5, ideal: 198.75, max: 255)
-        } detail: {
+        // Removing the sidebar pane also removes its divider and edge tracking area.
+        // Keep the terminal in the same structural position across both layouts.
+        HSplitView {
+            if showsSidebar {
+                sidebar
+                    .frame(minWidth: 172.5, idealWidth: 198.75, maxWidth: 255)
+                    .background(.regularMaterial)
+            }
             workspace
+                .layoutPriority(1)
         }
         .navigationTitle(l10n.string(.appName))
         .toolbar {
+            ToolbarItem(id: "dockshell.sidebar.toggle", placement: .navigation) {
+                let title = l10n.string(showsSidebar ? .sidebarHide : .sidebarShow)
+                Button { showsSidebar.toggle() } label: {
+                    Label(title, systemImage: "sidebar.left")
+                }
+                .labelStyle(.iconOnly)
+                .help(title)
+                .accessibilityIdentifier("dockshell.sidebar.toggle")
+            }
             ToolbarItem(placement: .primaryAction) {
                 HStack(spacing: 4) {
                     newConnectionMenu
@@ -318,6 +334,9 @@ public struct WorkspaceView: View {
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
+            SidebarSearchField(text: $model.searchText, prompt: l10n.string(.searchPlaceholder))
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 12).padding(.top, 8)
             HStack(spacing: 10) {
                 DockShellMark(brand: l10n.brand).frame(width: 34, height: 34).accessibilityHidden(true)
                 Text(verbatim: l10n.string(.appName)).font(.system(size: 16, weight: .semibold))
@@ -378,8 +397,6 @@ public struct WorkspaceView: View {
                 model.selectedProfileID = profile.id
                 connect(profile)
             }
-            .searchable(text: $model.searchText, placement: .sidebar,
-                        prompt: Text(verbatim: l10n.string(.searchPlaceholder)))
             .accessibilityLabel(Text(verbatim: l10n.string(.sidebarAccessibility)))
             .disabled(model.isMutating)
         }
@@ -508,6 +525,35 @@ public struct WorkspaceView: View {
     private func openLocalTerminal() {
         guard settings.isLoaded else { return }
         tabs.openLocal(settings: settings.settings)
+    }
+}
+
+/// Keep the standard macOS search field inside the independently toggled server pane.
+private struct SidebarSearchField: NSViewRepresentable {
+    @Binding var text: String
+    let prompt: String
+
+    func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+
+    func makeNSView(context: Context) -> NSSearchField {
+        let field = NSSearchField()
+        field.delegate = context.coordinator
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return field
+    }
+
+    func updateNSView(_ field: NSSearchField, context: Context) {
+        field.placeholderString = prompt
+        field.setAccessibilityLabel(prompt)
+        if field.stringValue != text { field.stringValue = text }
+    }
+
+    @MainActor final class Coordinator: NSObject, NSSearchFieldDelegate {
+        @Binding var text: String
+        init(text: Binding<String>) { _text = text }
+        func controlTextDidChange(_ notification: Notification) {
+            if let field = notification.object as? NSSearchField { text = field.stringValue }
+        }
     }
 }
 

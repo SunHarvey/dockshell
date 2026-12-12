@@ -162,19 +162,25 @@ enum M7WorkspaceUIVerification {
         await catalog.load()
         let settings = TerminalSettingsViewModel(service: SettingsService(repository: M7UISettings()))
         await settings.load()
+        let suite = "DockShell.SidebarTest." + UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite) else { throw failure("Could not isolate sidebar defaults") }
+        defer { defaults.removePersistentDomain(forName: suite) }
         let root = NSHostingView(rootView: WorkspaceView(model: catalog, l10n: l10n,
-            settings: settings, tabs: tabs))
+            settings: settings, tabs: tabs).defaultAppStorage(defaults))
+        root.sceneBridgingOptions = .toolbars
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1080, height: 720),
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = root
-        // List selection needs a visible, active target for the native pointer event.
+        // Synthetic events target this window directly. Manual clicks also need foreground focus.
         window.alphaValue = 1
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
         let interactiveDeadline = ContinuousClock.now.advanced(by: .seconds(120))
         defer { tabs.closeAll(); window.orderOut(nil); window.contentView = nil; window.close() }
-        try await waitUntil("The sidebar test window did not become active") { window.isKeyWindow && NSApp.isActive }
+        if interactive {
+            try await waitUntil("The sidebar test window did not become active") { window.isKeyWindow && NSApp.isActive }
+        }
         try await waitUntil("The native sidebar did not expose both disposable profiles") {
             root.layoutSubtreeIfNeeded()
             guard !catalog.isLoading, let table = sidebarTable(in: root) else { return false }
@@ -219,6 +225,16 @@ enum M7WorkspaceUIVerification {
             try check(tabs.tabs.isEmpty && factory.entries.isEmpty, "A single sidebar click opened a connection")
             try check(table.doubleAction != nil && table.target != nil,
                       "The native sidebar primary-action target or selector was not installed")
+            tabs.open(profile: profiles[0], settings: .defaults)
+            try await waitUntil("The sidebar fixture terminal did not connect") {
+                root.layoutSubtreeIfNeeded()
+                return tabs.selectedSession?.controller.phase == .connected
+            }
+            guard let controller = tabs.selectedSession?.controller,
+                  let terminal = surfaceView(in: root, controller: controller) as? SwiftTerm.TerminalView else {
+                throw failure("Missing terminal for sidebar test")
+            }
+            try await verifySidebarToggle(terminal: terminal, controller: controller, root: root, window: window)
         }
         tabs.closeAll()
         try await waitUntil("The sidebar activation fixture retained an open synthetic connection") {
@@ -416,6 +432,59 @@ enum M7WorkspaceUIVerification {
         try await factory.entries[1].connection.channel.produce(afterClose)
         try await waitUntil("Closing A stopped B's terminal output") { second.controller.deliveredBytes == previous + UInt64(afterClose.count) }
         return Lifetimes(views: [M7UIWeakView(firstView), M7UIWeakView(secondView)])
+    }
+
+    private static func verifySidebarToggle(terminal: SwiftTerm.TerminalView, controller: SSHSessionController,
+                                            root: NSView, window: NSWindow) async throws {
+        func mouse(_ type: NSEvent.EventType, at point: NSPoint) throws -> NSEvent {
+            sidebarEventNumber += 1
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                eventNumber: sidebarEventNumber, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1) else {
+                throw failure("Could not create sidebar fixture mouse event")
+            }
+            return event
+        }
+        func clickToggle() throws {
+            guard let button = window.toolbar?.items.first(where: { $0.itemIdentifier.rawValue == "dockshell.sidebar.toggle" })?.view else {
+                throw failure("Missing manual sidebar toggle")
+            }
+            let center = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+            NSApp.postEvent(try mouse(.leftMouseDown, at: center), atStart: false)
+            NSApp.postEvent(try mouse(.leftMouseUp, at: center), atStart: false)
+        }
+        try clickToggle()
+        try await waitUntil("Clicking Hide did not give the terminal the left edge") {
+            root.layoutSubtreeIfNeeded()
+            return sidebarTable(in: root) == nil && surfaceView(in: root, controller: controller) === terminal
+                && terminal.convert(NSPoint.zero, to: root).x < 2
+        }
+        terminal.feed(text: "\u{1b}[2J\u{1b}[Hsidebar-selection")
+        let rowY = terminal.isFlipped ? CGFloat(6) : terminal.bounds.maxY - 6
+        let start = terminal.convert(NSPoint(x: 140, y: rowY), to: nil)
+        let edge = terminal.convert(NSPoint(x: 1, y: rowY), to: nil)
+        let edgeHit = root.hitTest(root.superview?.convert(edge, from: nil) ?? edge)
+        try check(edgeHit === terminal || edgeHit?.isDescendant(of: terminal) == true,
+                  "The content area intercepted a selection at the terminal's left edge")
+        terminal.mouseDown(with: try mouse(.leftMouseDown, at: start))
+        terminal.mouseDragged(with: try mouse(.leftMouseDragged, at: start))
+        terminal.mouseDragged(with: try mouse(.leftMouseDragged, at: edge))
+        terminal.mouseUp(with: try mouse(.leftMouseUp, at: edge))
+        try check(terminal.getSelection()?.contains("sidebar") == true && sidebarTable(in: root) == nil,
+                  "Dragging terminal text to the left edge lost the selection or revealed the sidebar")
+        try clickToggle()
+        try await waitUntil("Clicking Show did not restore the catalog beside the original terminal") {
+            root.layoutSubtreeIfNeeded()
+            return sidebarTable(in: root) != nil && terminal.convert(NSPoint.zero, to: root).x > 170
+                && surfaceView(in: root, controller: controller) === terminal
+        }
+        var ancestor = sidebarTable(in: root)?.superview
+        while let view = ancestor, !(view is NSSplitView) { ancestor = view.superview }
+        if let split = ancestor as? NSSplitView, let pane = split.arrangedSubviews.first {
+            try check(split.delegate?.splitView?(split, canCollapseSubview: pane) != true,
+                      "Dragging the divider could collapse the server sidebar")
+        }
+        print("PASS manual sidebar: toolbar collapse/expand, terminal text selection to left edge, same live terminal")
     }
 
     /// A complete ANSI cursor report is ESC [ <positive row> ; <positive column> R.
