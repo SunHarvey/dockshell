@@ -187,7 +187,7 @@ private final class DockShellTerminalView: SwiftTerm.TerminalView, TerminalSurfa
     func setLogCapture(enabled: Bool, limit: Int) {
         guard let logCapture else { return }
         logCapture.updateBudget(limit)
-        if enabled { logCapture.resume(getTerminal(), hasPartialScalar: logBoundaries.hasPartialScalar) }
+        if enabled { logCapture.resume(getTerminal()) }
         else { logCapture.pause(getTerminal()) }
     }
     func takeLogEvents() -> [TerminalLogEvent] { logCapture?.takeEvents() ?? [] }

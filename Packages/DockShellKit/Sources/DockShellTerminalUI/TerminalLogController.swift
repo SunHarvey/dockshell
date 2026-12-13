@@ -184,7 +184,7 @@ public final class TerminalLogController: ObservableObject {
 final class TerminalLogRun {
     enum Operation {
         case events([TerminalLogEvent], Int)
-        case beginRecording(Date)
+        case beginRecording
         case limit(Int)
         case snapshot(TerminalLogTail, CheckedContinuation<Data, any Error>)
         case close
@@ -223,13 +223,9 @@ final class TerminalLogRun {
     }
     func beginRecording() {
         guard !failed, !closing else { return }
-        let boundary = Operation.beginRecording(Date())
-        if let last = queue.last, case .beginRecording = last {
-            queue[queue.count - 1] = boundary
-        } else {
-            guard queue.count < 256 else { onError?(.queueFull); finish(incomplete: true); return }
-            queue.append(boundary)
-        }
+        if case .beginRecording? = queue.last { return }
+        guard queue.count < 256 else { onError?(.queueFull); finish(incomplete: true); return }
+        queue.append(.beginRecording)
         drain()
     }
     func setLimit(_ bytes: Int) {
@@ -258,7 +254,6 @@ final class TerminalLogRun {
                 initialized = true
                 do {
                     store = try await storage.create(connectionID: id, limit: initialLimit, olderRemoved: format.labels.olderRemoved)
-                    try await store?.append(format.marker(format.labels.started))
                     onReady?()
                 } catch { failed = true; onError?((error as? TerminalLogError) ?? .writeFailed) }
             }
@@ -269,14 +264,13 @@ final class TerminalLogRun {
                     case let .events(events, cost):
                         queuedBytes -= cost
                         if !failed { try await store?.append(format.encode(events)) }
-                    case let .beginRecording(date):
+                    case .beginRecording:
                         do { try await store?.beginRecording() }
                         catch {
                             // A failed boundary must not expose the preceding recording.
                             store = nil
                             throw error
                         }
-                        if !failed { try await store?.append(format.marker(format.labels.started, at: date)) }
                     case let .limit(bytes): try await store?.setLimit(bytes)
                     case let .snapshot(tail, continuation):
                         do {

@@ -6,8 +6,6 @@ import Foundation
 struct TerminalFeedBoundaries {
     private enum State { case text, escape, intermediate, csi, string, stringEscape }
     private var state = State.text
-    private var remainingUTF8Bytes = 0
-    var hasPartialScalar: Bool { remainingUTF8Bytes > 0 }
 
     mutating func segments(_ bytes: ArraySlice<UInt8>) -> [ArraySlice<UInt8>] {
         var result: [ArraySlice<UInt8>] = []
@@ -27,15 +25,6 @@ struct TerminalFeedBoundaries {
             var complete = false
             switch state {
             case .text:
-                if byte >= 0x80 || remainingUTF8Bytes > 0 {
-                    switch byte {
-                    case 0x80...0xbf: remainingUTF8Bytes = max(0, remainingUTF8Bytes - 1)
-                    case 0xc2...0xdf: remainingUTF8Bytes = 1
-                    case 0xe0...0xef: remainingUTF8Bytes = 2
-                    case 0xf0...0xf4: remainingUTF8Bytes = 3
-                    default: remainingUTF8Bytes = 0
-                    }
-                }
                 if byte < 0x20 || byte == 0x7f {
                     if start < index { emit(start..<index) }
                     start = index

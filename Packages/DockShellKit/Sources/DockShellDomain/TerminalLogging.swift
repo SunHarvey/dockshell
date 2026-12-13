@@ -9,7 +9,6 @@ public enum TerminalLogError: Error, Equatable, Sendable {
 public enum TerminalLogEvent: Sendable, Equatable {
     case text(Data)
     case alternateScreen(entered: Bool, at: Date)
-    case omittedPartialLine
     case truncatedLongLine
     case discontinuity
 
@@ -29,12 +28,11 @@ public struct TerminalLogTail: Sendable {
 
 /// All human-readable markers are supplied by String Catalog at the composition root.
 public struct TerminalLogLabels: Sendable {
-    public let started, ended, alternateEntered, alternateExited: String
-    public let omittedPartial, truncatedLine, incomplete, olderRemoved: String
-    public init(started: String, ended: String, alternateEntered: String, alternateExited: String,
-                omittedPartial: String, truncatedLine: String, incomplete: String, olderRemoved: String) {
-        self.started = started; self.ended = ended; self.alternateEntered = alternateEntered
-        self.alternateExited = alternateExited; self.omittedPartial = omittedPartial
+    public let ended, alternateEntered, alternateExited: String
+    public let truncatedLine, incomplete, olderRemoved: String
+    public init(ended: String, alternateEntered: String, alternateExited: String,
+                truncatedLine: String, incomplete: String, olderRemoved: String) {
+        self.ended = ended; self.alternateEntered = alternateEntered; self.alternateExited = alternateExited
         self.truncatedLine = truncatedLine; self.incomplete = incomplete; self.olderRemoved = olderRemoved
     }
 }

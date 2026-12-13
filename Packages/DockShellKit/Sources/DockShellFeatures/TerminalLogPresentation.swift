@@ -4,9 +4,9 @@ import SwiftUI
 
 public extension L10n {
     var terminalLogLabels: TerminalLogLabels {
-        TerminalLogLabels(started: string(.logStarted), ended: string(.logEnded),
+        TerminalLogLabels(ended: string(.logEnded),
             alternateEntered: string(.logAlternateEntered), alternateExited: string(.logAlternateExited),
-            omittedPartial: string(.logOmitted), truncatedLine: string(.logTruncated),
+            truncatedLine: string(.logTruncated),
             incomplete: string(.logIncomplete), olderRemoved: string(.logOlderRemoved))
     }
     var terminalMenuLabels: TerminalMenuLabels {

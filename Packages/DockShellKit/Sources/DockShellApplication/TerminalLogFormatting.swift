@@ -17,7 +17,6 @@ public struct TerminalLogFormatting: Sendable {
             case let .text(bytes): result.append(bytes)
             case let .alternateScreen(entered, date):
                 result.append(marker(entered ? labels.alternateEntered : labels.alternateExited, at: date))
-            case .omittedPartialLine: result.append(marker(labels.omittedPartial))
             case .truncatedLongLine: result.append(marker(labels.truncatedLine))
             case .discontinuity: result.append(marker(labels.incomplete))
             }

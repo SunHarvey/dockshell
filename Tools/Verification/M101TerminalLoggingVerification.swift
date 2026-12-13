@@ -134,7 +134,7 @@ enum M101TerminalLoggingVerification {
         try checkText("")
         toggle(true)
         feed("2m continuation\r\nnew 中文🙂\r\n")
-        try checkText("new 中文🙂\n")
+        try checkText("paused prefix continuation\nnew 中文🙂\n")
 
         // A scalar can be split across the switch before its first cell is visible.
         toggle(false)
@@ -143,7 +143,7 @@ enum M101TerminalLoggingVerification {
         toggle(true)
         surface.feed(emoji.suffix(2))
         feed(" partial\r\nafter scalar\r\n")
-        try checkText("after scalar\n")
+        try checkText("🙂 partial\nafter scalar\n")
 
         for normalLine in ["private prefix", ""] {
             toggle(false)
@@ -168,14 +168,22 @@ enum M101TerminalLoggingVerification {
         feed("private before editor\u{1b}[?104")
         toggle(true)
         feed("9hhidden\u{1b}[?1049l continued\r\nfirst after editor\r\n")
-        try checkText("first after editor\n")
+        try checkText("private before editor\n continued\nfirst after editor\n")
 
         feed("logged before editor\u{1b}[?104")
         feed("9hhidden\u{1b}[?1049l continued\r\nfirst full line\r\n")
         try checkText("logged before editor\n continued\nfirst full line\n")
         feed("one prompt\u{1b}[?1049hfirst\u{1b}[?1049l\u{1b}[?1049hsecond\u{1b}[?1049l done\r\n")
         try checkText("one prompt\n done\n")
-        print("PASS paused log feed: scroll, resize, split CSI and UTF-8, alternate screens and first complete line on resume")
+
+        toggle(false)
+        let wrapped = String(repeating: "host", count: Int(surface.terminalSize.columns)) + "中文"
+        feed("earlier line\r\n" + wrapped + "$ ")
+        toggle(true)
+        try check(surface.logTail().data == Data((wrapped + "$ ").utf8), "Wrapped prompt missing from immediate snapshot")
+        feed("lx\u{8}s\r\n")
+        try checkText(wrapped + "$ ls\n")
+        print("PASS paused log feed: current prompt and edits, soft wraps, split CSI and UTF-8, alternate screens and resize")
     }
 
     private static func settingsPreview(l10n: L10n) async throws {
@@ -352,6 +360,7 @@ enum M101TerminalLoggingVerification {
         let channel = await transport.currentChannel()
         guard let view = terminal(root) else { throw failure("Production SSH terminal did not mount") }
         let identity = ObjectIdentifier(view)
+        try check(try await logger.snapshot().isEmpty, "Starting a connection added text to an empty log")
         try await send("HELLO 中文🙂\r\n", channel, controller)
         controller.receiveInput(Data("DO_NOT_LOG_UNECHOED_INPUT".utf8))
         try await send("\u{1b}[?1049h\u{1b}[H\u{1b}[2JHIDDEN_VIM_CONTENT", channel, controller)
@@ -372,27 +381,26 @@ enum M101TerminalLoggingVerification {
         edited.logEnabled = false
         try await settings.save(edited)
         try await wait("Saving log switch did not pause active connection") { root.layoutSubtreeIfNeeded(); return logger.currentPhase == .retained }
-        try await send("IGNORED_WHILE_DISABLED\r\nIGNORED_PARTIAL", channel, controller)
+        try await send("IGNORED_WHILE_DISABLED\r\nCURRENT_PARTIAL", channel, controller)
         edited.logEnabled = true
         try await settings.save(edited)
         try await wait("Saving log switch did not resume active connection") { root.layoutSubtreeIfNeeded(); return logger.currentPhase == .recording }
         try await send("_CONTINUATION\r\nRECORDED_AGAIN\r\n", channel, controller)
         let resumed = asText(try await logger.snapshot())
-        try check(!resumed.contains("HELLO") && !resumed.contains("AFTER_VIM") && !resumed.contains("IGNORED")
-            && !resumed.contains("_CONTINUATION") && resumed.contains("RECORDED_AGAIN"),
-            "Settings restart included pre-pause or disabled output")
+        try check(resumed == "CURRENT_PARTIAL_CONTINUATION\nRECORDED_AGAIN\n", "Settings resume must start with the current line")
         guard let toggle = view.menu?.items.first(where: { $0.identifier?.rawValue == "dockshell.log.toggle" }),
               let toggleAction = toggle.action else { throw failure("Current-connection logging control is missing") }
         try check(NSApp.sendAction(toggleAction, to: toggle.target, from: toggle), "Pause menu action did not dispatch")
         try check(!logger.isRecordingEnabled && settings.settings.logEnabled, "Manual pause changed global preferences")
-        try await send("MANUAL_PAUSE_OMITTED\r\n", channel, controller)
+        try await send("MANUAL_PAUSE_OMITTED\r\nhost:~$ ", channel, controller)
         let paused = asText(try await logger.snapshot())
         try check(paused.contains("RECORDED_AGAIN") && !paused.contains("MANUAL_PAUSE_OMITTED"),
             "Pausing made the last recording unavailable or kept capturing")
         try check(NSApp.sendAction(toggleAction, to: toggle.target, from: toggle), "Resume menu action did not dispatch")
-        try check(!asText(try await logger.snapshot()).contains("RECORDED_AGAIN"),
-            "Restart did not replace the snapshot range before the next output")
-        try await send("MANUAL_RESUMED\r\n", channel, controller)
+        try check(asText(try await logger.snapshot()) == "host:~$ ", "Manual restart did not start at the visible prompt")
+        try await send("ls", channel, controller)
+        try check(asText(try await logger.snapshot()) == "host:~$ ls", "Restart lost the current command before Enter")
+        try await send("\r\nMANUAL_RESUMED\r\n", channel, controller)
         let manual = asText(try await logger.snapshot())
         try check(manual.contains("MANUAL_RESUMED") && !manual.contains("RECORDED_AGAIN")
             && !manual.contains("MANUAL_PAUSE_OMITTED"), "Manual restart did not start a fresh recording")
@@ -462,8 +470,8 @@ enum M101TerminalLoggingVerification {
             && view.validateUserInterfaceItem(copy), "Copy log menu is disabled, misplaced or not localized")
         let expected = try await logger.snapshot()
         let expectedText = asText(expected)
-        try check(expectedText.contains("MANUAL_RESUMED") && expectedText.hasSuffix("SNAPSHOT_TAIL 中文🙂")
-            && !expectedText.contains("RECORDED_AGAIN"), "Snapshot did not use the latest recording and current tail")
+        try check(expectedText == "host:~$ ls\nMANUAL_RESUMED\nBACKGROUND_OUTPUT\nSNAPSHOT_TAIL 中文🙂",
+                  "Copy and export must contain exactly the latest terminal output, including its current tail")
         try check(NSApp.sendAction(copyAction, to: copy.target, from: copy), "Native log copy did not dispatch")
         try await wait("Clipboard did not receive the current UTF-8 log as plain text") {
             pasteboard.string(forType: .string) == expectedText

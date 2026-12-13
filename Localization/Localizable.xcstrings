@@ -2976,40 +2976,6 @@
         }
       }
     },
-    "log.marker.omitted": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "An existing partial line was omitted when recording resumed."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "恢复记录时略过已有半行，避免补录关闭期间的内容。"
-          }
-        }
-      }
-    },
-    "log.marker.started": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Terminal log recording started."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "开始记录终端日志。"
-          }
-        }
-      }
-    },
     "log.marker.truncated": {
       "extractionState": "manual",
       "localizations": {

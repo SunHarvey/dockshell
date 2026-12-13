@@ -36,7 +36,21 @@ final class TerminalTextCapture {
 
     func begin(_ terminal: Terminal) {
         alternate = terminal.isCurrentBufferAlternate
-        nextRow = absoluteCursorRow(terminal)
+        let cursor = absoluteCursorRow(terminal)
+        nextRow = cursor
+        inspectRestoredLine = alternate
+        omitCurrentLine = false
+        guard !alternate else { return }
+        // A soft-wrapped prompt is one logical line. Seed only its completed
+        // display rows; leave the cursor row live so edits and snapshots agree.
+        var start = cursor
+        while start > terminal.buffer.totalLinesTrimmed, terminal.getScrollInvariantLine(row: start)?.isWrapped == true {
+            start -= 1
+        }
+        for row in start..<cursor {
+            prefix.append(text(of: terminal.getScrollInvariantLine(row: row), in: terminal))
+        }
+        normalCursorLine = terminal.getScrollInvariantLine(row: cursor)
     }
 
     func linefeed(_ terminal: Terminal) { drain(terminal, isLinefeed: true) }
@@ -74,9 +88,7 @@ final class TerminalTextCapture {
         } else {
             // SwiftTerm has already restored the normal buffer and cursor here.
             // Only a partial line needs omission; a blank prompt must accept new output.
-            let omit = inspectRestoredLine && cursorLineIsPartial(terminal)
-            if omit && !omitCurrentLine { emitted.append(.omittedPartialLine) }
-            omitCurrentLine = omit
+            omitCurrentLine = inspectRestoredLine && cursorLineIsPartial(terminal)
             if inspectRestoredLine { restoredPrefix.removeAll() }
             inspectRestoredLine = false
         }
@@ -95,17 +107,12 @@ final class TerminalTextCapture {
         nextRow = nil
     }
 
-    func resume(_ terminal: Terminal, hasPartialScalar: Bool) {
+    func resume(_ terminal: Terminal) {
         guard !enabled else { return }
         enabled = true
         prefix.clear()
         restoredPrefix.removeAll(); carriedRemovedBytes = 0
-        alternate = terminal.isCurrentBufferAlternate
-        nextRow = absoluteCursorRow(terminal)
-        // Do not accidentally export a partially entered command from while logging was off.
-        inspectRestoredLine = alternate
-        omitCurrentLine = !alternate && (hasPartialScalar || cursorLineIsPartial(terminal))
-        if omitCurrentLine { emitted.append(.omittedPartialLine) }
+        begin(terminal)
     }
 
     /// Reflow is not new terminal output. Preserve the pending logical line across resize.
