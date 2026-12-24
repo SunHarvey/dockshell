@@ -195,8 +195,19 @@ enum M7TabsVerification {
         let background = Data("background 中文🙂\r\n".utf8) + Data(repeating: 97, count: 12_289)
         try await first.channel.send(background)
         try await waitUntil("The unselected tab lost or stopped its background output") { firstSurface.bytes == background }
-        try require(secondSurface.bytes.isEmpty && changes == 0,
-                    "Background output crossed into another terminal or refreshed tab state for each byte block")
+        try require(secondSurface.bytes.isEmpty && changes == 1 && tabs.tabs[0].hasUnreadOutput
+                    && !tabs.tabs[1].hasUnreadOutput,
+                    "Multiple output blocks must mark only the hidden tab and publish exactly once")
+        tabs.move(id: firstID, to: 1)
+        try require(tabs.tabs[1].id == firstID && tabs.tabs[1].hasUnreadOutput, "Unread state lost on reorder")
+        tabs.select(id: firstID)
+        try require(!tabs.tabs[1].hasUnreadOutput, "Selecting a tab did not clear its unread state")
+        tabs.select(id: secondID)
+        changes = 0
+        let next = Data("new background output\r\n".utf8)
+        try await first.channel.send(next)
+        try await waitUntil("Second background output lost") { firstSurface.bytes == background + next }
+        try require(changes == 1 && tabs.tabs[1].hasUnreadOutput, "Unread indicator did not rearm")
         observation.cancel()
         for _ in 0..<16 { tabs.select(id: firstID); tabs.select(id: secondID) }
         try require(firstSurface.resets == firstResets && secondSurface.resets == secondResets,

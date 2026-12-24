@@ -20,6 +20,7 @@ public final class LocalTerminalController: ObservableObject, TerminalViewContro
     /// Parser throughput is intentionally not @Published.
     public private(set) var deliveredBytes: UInt64 = 0
     public private(set) var isPresentationActive = true
+    package var onNextOutput: (() -> Void)?
 
     private let factory: any LocalTerminalFactory
     public let logging: TerminalLogController?
@@ -131,6 +132,10 @@ public final class LocalTerminalController: ObservableObject, TerminalViewContro
                     self.surface?.feed(Array(bytes)[...])
                     self.logging?.collect()
                     self.deliveredBytes += UInt64(bytes.count)
+                    if let notify = self.onNextOutput, !bytes.isEmpty {
+                        self.onNextOutput = nil
+                        notify()
+                    }
                 }
                 // Preserve all final PTY bytes before presenting the shell's exit status.
                 let code = try await channel.exitStatus()

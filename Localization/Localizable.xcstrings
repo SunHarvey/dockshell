@@ -5424,6 +5424,23 @@
         }
       }
     },
+    "tab.unread": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New terminal output"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "终端有新输出"
+          }
+        }
+      }
+    },
     "tab.close": {
       "extractionState": "manual",
       "localizations": {

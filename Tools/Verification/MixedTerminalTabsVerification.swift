@@ -215,10 +215,34 @@ enum MixedTerminalTabsVerification {
         }
         let remoteInput = await factory.remoteChannels[0].received()
         try check(remoteInput.isEmpty, "Local native input crossed into SSH")
+        func badge(_ id: UUID, in view: NSView) -> NSView? {
+            if view.identifier?.rawValue == "dockshell.tab.unread." + id.uuidString { return view }
+            for child in view.subviews {
+                if let match = badge(id, in: child) { return match }
+            }
+            return nil
+        }
+        guard let remoteBadge = badge(remoteID, in: root), let width = remoteBadge.superview?.frame.width else {
+            throw MixedTabsFailure(description: "Missing SSH tab output indicator")
+        }
+        try check(remoteBadge.isHidden, "An idle background tab was marked unread")
+        try await factory.remoteChannels[0].emit(Data("background SSH\r\n".utf8))
+        try await wait("Background SSH output did not show a blue dot") {
+            root.layoutSubtreeIfNeeded()
+            return !remoteBadge.isHiddenOrHasHiddenAncestor
+        }
+        try check(remoteBadge.frame.size == NSSize(width: 6, height: 6) && remoteBadge.superview?.frame.width == width,
+                  "Unread indicator resized the tab or has the wrong dimensions")
         for arrangement in [TerminalArrangement.horizontal, .vertical, .tabs] {
             tabs.setArrangement(arrangement)
             try await Task.sleep(for: .milliseconds(40))
             root.layoutSubtreeIfNeeded()
+            if arrangement != .tabs {
+                let previous = remote.controller.deliveredBytes
+                try await factory.remoteChannels[0].emit(Data("visible SSH\r\n".utf8))
+                try await wait("Tiled terminal missed output") { remote.controller.deliveredBytes > previous }
+            }
+            try check(tabs.tabs.allSatisfy { !$0.hasUnreadOutput }, "Tiled output left an unread indicator")
             try check(surface(in: root, controller: local) === localView && surface(in: root, controller: remote.controller) === remoteView,
                       "Mixed tiling replaced a terminal view")
         }
@@ -228,12 +252,21 @@ enum MixedTerminalTabsVerification {
             return window.firstResponder === remoteView && localView.isHiddenOrHasHiddenAncestor
         }
         try await factory.localChannels[0].emit(Data("hidden-local-output 中文🙂\r\n".utf8))
-        try await wait("Hidden local terminal stopped parsing its output") { local.deliveredBytes > 0 }
+        try await wait("Hidden local terminal did not show unread output") {
+            root.layoutSubtreeIfNeeded()
+            return local.deliveredBytes > 0 && badge(localID, in: root)?.isHidden == false
+        }
         tabs.select(id: localID)
         try await wait("Reselecting the local tab lost its existing surface") {
             root.layoutSubtreeIfNeeded()
             return window.firstResponder === localView && !localView.isHiddenOrHasHiddenAncestor
+                && badge(localID, in: root)?.isHidden == true
         }
+        let before = local.deliveredBytes
+        try await factory.localChannels[0].emit(Data("selected local\r\n".utf8))
+        try await wait("Selected local terminal missed output") { local.deliveredBytes > before }
+        try check(tabs.tabs.allSatisfy { !$0.hasUnreadOutput }, "Selected terminal became unread")
+        print("PASS unread output: SSH/local badges, fixed tab width, selection and both split layouts")
         tabs.close(id: remoteID)
         try check(tabs.tabs.count == 1 && local.phase == .running, "Closing SSH stopped the native local shell")
         print("PASS mixed native tabs: mounted local/SSH views, Unicode input isolation, stable split/switch identity, background output and focused selection")

@@ -48,6 +48,14 @@ public final class TerminalWorkspaceTab: Identifiable {
 
     public let id: UUID
     public let content: Content
+    public fileprivate(set) var hasUnreadOutput = false
+
+    fileprivate func observeNextOutput(_ action: (() -> Void)?) {
+        switch content {
+        case .ssh(let session): session.controller.onNextOutput = action
+        case .local(let controller): controller.onNextOutput = action
+        }
+    }
 
     fileprivate init(session: TerminalTabSession) { id = session.id; content = .ssh(session) }
     fileprivate init(local: LocalTerminalController) { id = UUID(); content = .local(local) }
@@ -82,6 +90,7 @@ public final class TerminalWorkspaceTab: Identifiable {
     }
 
     func close() {
+        observeNextOutput(nil)
         setPresentationActive(false)
         switch content {
         case .ssh(let session):
@@ -378,7 +387,20 @@ public final class TerminalTabsViewModel: ObservableObject {
     private func synchronizePresentationActivity() {
         // Explicit terminal clicks/input remain independent. Suppress only automatic
         // terminal focus while a batch draft may be in progress, including on reconnect.
-        for tab in tabs { tab.setPresentationActive(!showsBatchCommands && tab.id == selectedID) }
+        for tab in tabs {
+            tab.setPresentationActive(!showsBatchCommands && tab.id == selectedID)
+            // Visibility is independent of keyboard focus in split and batch modes.
+            if isTiled || tab.id == selectedID {
+                tab.hasUnreadOutput = false
+                tab.observeNextOutput(nil)
+            } else if !tab.hasUnreadOutput {
+                tab.observeNextOutput { [weak self, weak tab] in
+                    guard let self, let tab else { return }
+                    self.objectWillChange.send()
+                    tab.hasUnreadOutput = true
+                }
+            }
+        }
     }
 
     deinit {

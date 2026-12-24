@@ -9,15 +9,18 @@ public struct TerminalTabBarItem: Identifiable, Equatable, Sendable {
     public let tooltip: String
     public let phase: SSHSessionPhase
     public let needsAttention: Bool
+    public let hasUnreadOutput: Bool
     /// One-based position in the owning workspace, including for a single tiled label.
     public let ordinal: Int
 
-    public init(id: UUID, title: String, tooltip: String, phase: SSHSessionPhase, needsAttention: Bool, ordinal: Int = 1) {
+    public init(id: UUID, title: String, tooltip: String, phase: SSHSessionPhase, needsAttention: Bool, ordinal: Int = 1,
+                hasUnreadOutput: Bool = false) {
         self.id = id
         self.title = title
         self.tooltip = tooltip
         self.phase = phase
         self.needsAttention = needsAttention
+        self.hasUnreadOutput = hasUnreadOutput
         self.ordinal = max(1, ordinal)
     }
 }
@@ -426,6 +429,7 @@ private final class NativeTerminalTabCell: NSView {
     private let titleLabel = TabTitleField(labelWithString: "")
     private let ordinalLabel = TabTitleField(labelWithString: "")
     private let dot = TabStatusDot()
+    private let unreadDot = TabStatusDot()
     private var selected = false
     private var phase: SSHSessionPhase = .idle
     private var needsAttention = false
@@ -480,7 +484,11 @@ private final class NativeTerminalTabCell: NSView {
         dot.wantsLayer = true
         dot.layer?.cornerRadius = 3
         dot.setAccessibilityElement(false)
-        for view in [selectButton, ordinalLabel, dot, titleLabel, closeButton] { addSubview(view) }
+        unreadDot.identifier = NSUserInterfaceItemIdentifier("\(identifierPrefix).unread.\(id.uuidString)")
+        unreadDot.wantsLayer = true
+        unreadDot.layer?.cornerRadius = Self.dotSize / 2
+        unreadDot.setAccessibilityElement(false)
+        for view in [selectButton, ordinalLabel, dot, titleLabel, unreadDot, closeButton] { addSubview(view) }
     }
 
     required init?(coder: NSCoder) { nil }
@@ -491,6 +499,7 @@ private final class NativeTerminalTabCell: NSView {
         self.selected = selected
         phase = item.phase
         needsAttention = item.needsAttention
+        unreadDot.isHidden = !item.hasUnreadOutput
         titleLabel.stringValue = item.title
         ordinalLabel.stringValue = String(item.ordinal)
         needsLayout = true
@@ -519,7 +528,10 @@ private final class NativeTerminalTabCell: NSView {
                            width: Self.dotSize, height: Self.dotSize)
         dot.isHidden = bounds.width < 92
         let left = titleStart(showDot: !dot.isHidden)
-        let right = closeButton.frame.minX
+        // Keep the cell width and both button hit areas unchanged.
+        unreadDot.frame = NSRect(x: closeButton.frame.minX - Self.dotSize / 2,
+                                 y: dot.frame.minY, width: Self.dotSize, height: Self.dotSize)
+        let right = unreadDot.isHidden ? closeButton.frame.minX : unreadDot.frame.minX - Self.gap
         let titleSize = titleLabel.intrinsicContentSize
         let titleWidth = min(titleLabel.untruncatedWidth, max(0, right - left))
         // Center short names in the tab. Let longer ones use all space between the controls.
@@ -552,6 +564,7 @@ private final class NativeTerminalTabCell: NSView {
                 }
             }
             dot.layer?.backgroundColor = status.cgColor
+            unreadDot.layer?.backgroundColor = NSColor.systemBlue.cgColor
         }
     }
 

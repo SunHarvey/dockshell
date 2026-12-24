@@ -4,6 +4,7 @@ import SwiftUI
 
 @MainActor
 private func terminalTabItem(_ tab: TerminalWorkspaceTab, ordinal: Int, l10n: L10n) -> TerminalTabBarItem {
+    let unreadHint = tab.hasUnreadOutput ? l10n.string(.tabUnread) + "\n" : ""
     switch tab.content {
     case .ssh(let session):
         let profile = session.controller.profile
@@ -11,8 +12,8 @@ private func terminalTabItem(_ tab: TerminalWorkspaceTab, ordinal: Int, l10n: L1
         let endpoint = profile.map { $0.username + "@" + $0.host + ":" + String($0.port) } ?? ""
         let title = profile?.name ?? ""
         let detail = endpoint + " · " + phase
-        return TerminalTabBarItem(id: tab.id, title: title, tooltip: title.isEmpty ? detail : title + "\n" + detail,
-            phase: session.controller.phase, needsAttention: session.needsAttention, ordinal: ordinal)
+        return TerminalTabBarItem(id: tab.id, title: title, tooltip: unreadHint + (title.isEmpty ? detail : title + "\n" + detail),
+            phase: session.controller.phase, needsAttention: session.needsAttention, ordinal: ordinal, hasUnreadOutput: tab.hasUnreadOutput)
     case .local(let controller):
         let phase: SSHSessionPhase
         let detail: L10nKey
@@ -34,8 +35,8 @@ private func terminalTabItem(_ tab: TerminalWorkspaceTab, ordinal: Int, l10n: L1
             detail = .localTerminalExited
         }
         let title = l10n.string(.localTerminalTitle)
-        return TerminalTabBarItem(id: tab.id, title: title, tooltip: title + " · " + l10n.string(detail),
-                                  phase: phase, needsAttention: controller.error != nil, ordinal: ordinal)
+        return TerminalTabBarItem(id: tab.id, title: title, tooltip: unreadHint + title + " · " + l10n.string(detail),
+                                  phase: phase, needsAttention: controller.error != nil, ordinal: ordinal, hasUnreadOutput: tab.hasUnreadOutput)
     }
 }
 

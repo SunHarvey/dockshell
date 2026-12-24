@@ -18,6 +18,7 @@ public final class SSHSessionController: ObservableObject, TerminalViewControlle
     public private(set) var deliveredBytes: UInt64 = 0
     /// Workspace focus policy only; never used to filter input or terminal protocol replies.
     public private(set) var isPresentationActive = true
+    package var onNextOutput: (() -> Void)?
     private let transport: any SSHTransport
     public let logging: TerminalLogController?
     private weak var surface: (any TerminalSurface)?
@@ -143,6 +144,10 @@ public final class SSHSessionController: ObservableObject, TerminalViewControlle
                     self.surface?.feed(Array(bytes)[...])
                     self.logging?.collect()
                     self.deliveredBytes += UInt64(bytes.count)
+                    if let notify = self.onNextOutput, !bytes.isEmpty {
+                        self.onNextOutput = nil
+                        notify()
+                    }
                 }
                 let outcome = await (channel as? any SSHSessionOutcome)?.completionError()
                 if self?.generation == token { self?.finish(error: outcome, token: token) }

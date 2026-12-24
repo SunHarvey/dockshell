@@ -207,6 +207,7 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case tabClose = "tab.close"
     case tabNew = "tab.new"
     case tabNewHelp = "tab.newhelp"
+    case tabUnread = "tab.unread"
     case tabAttention = "tab.attention"
     case sshReconnect = "ssh.reconnect"
     case sshReconnectReturnHint = "ssh.reconnect.returnhint"
