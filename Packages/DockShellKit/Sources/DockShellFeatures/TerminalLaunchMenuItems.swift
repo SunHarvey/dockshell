@@ -41,14 +41,15 @@ struct SavedServerMenuItems: View {
     var body: some View {
         let profilesByGroup = Dictionary(grouping: profiles, by: \.groupID)
         ForEach(groups) { group in
-            let members = profilesByGroup[group.id] ?? []
-            Menu {
-                serverButtons(members)
-            } label: {
-                Label(group.name, systemImage: "folder")
+            if let members = profilesByGroup[group.id] {
+                Menu {
+                    serverButtons(members)
+                } label: {
+                    Label(group.name, systemImage: "folder")
+                }
+                .disabled(!canConnect)
+                .accessibilityIdentifier("dockshell.terminal.open-group." + group.id.uuidString)
             }
-            .disabled(!canConnect || members.isEmpty)
-            .accessibilityIdentifier("dockshell.terminal.open-group." + group.id.uuidString)
         }
         serverButtons(profilesByGroup[nil] ?? [])
     }
@@ -56,8 +57,9 @@ struct SavedServerMenuItems: View {
     private func serverButtons(_ servers: [ServerProfile]) -> some View {
         ForEach(servers) { profile in
             Button { connect(profile.id) } label: {
-                Text(verbatim: profile.name + " — " + profile.username + "@" + profile.host)
+                Text(verbatim: profile.name)
             }
+            .help(Text(verbatim: profile.username + "@" + profile.host))
             .disabled(!canConnect)
             .accessibilityIdentifier("dockshell.terminal.open-server." + profile.id.uuidString)
         }
