@@ -338,6 +338,13 @@ enum M7WorkspaceUIVerification {
             firstView.isHiddenOrHasHiddenAncestor && !secondView.isHiddenOrHasHiddenAncestor
                 && window.firstResponder === secondView
         }
+        guard let fileSplit = sequence(first: secondView, next: { $0.superview })
+            .first(where: { $0.identifier?.rawValue == "dockshell.sftp.workspace" }) as? NSSplitView else {
+            throw failure("The focused terminal was missing its file split view")
+        }
+        let sidebarAction = #selector(NSSplitViewController.toggleSidebar(_:))
+        try check(!fileSplit.responds(to: sidebarAction), "The file split intercepted the sidebar menu action")
+        print("PASS AppKit sidebar menu action lookup with a connected terminal")
         guard let firstTerminal = firstView as? SwiftTerm.TerminalView,
               let secondTerminal = secondView as? SwiftTerm.TerminalView else {
             throw failure("The live settings fixture lost its native terminals")

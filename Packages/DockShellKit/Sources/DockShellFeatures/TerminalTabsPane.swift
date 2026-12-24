@@ -99,7 +99,8 @@ private struct FileWorkspaceRepresentable: NSViewRepresentable {
 }
 
 @MainActor
-private final class NativeFileWorkspaceSplit: NSSplitView, NSSplitViewDelegate {
+private final class NativeFileWorkspaceSplit: NSSplitView {
+    private let layoutDelegate = LayoutDelegate()
     private let terminalHost: NSHostingView<TerminalTabsContent>
     private var fileHost: NSHostingView<SFTPBrowserPane>?
     private var visibleID: UUID?
@@ -112,7 +113,9 @@ private final class NativeFileWorkspaceSplit: NSSplitView, NSSplitViewDelegate {
         super.init(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
         isVertical = true
         dividerStyle = .thin
-        delegate = self
+        // AppKit consults the delegate when resolving sidebar menu actions.
+        // A split view that delegates to itself recurses in responds(to:).
+        delegate = layoutDelegate
         identifier = NSUserInterfaceItemIdentifier("dockshell.sftp.workspace")
         terminalHost.sizingOptions = []
         addArrangedSubview(terminalHost)
@@ -168,15 +171,22 @@ private final class NativeFileWorkspaceSplit: NSSplitView, NSSplitViewDelegate {
         fileHost?.layoutSubtreeIfNeeded()
     }
 
-    func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat,
-                   ofSubviewAt dividerIndex: Int) -> CGFloat { minimumTerminal }
-    func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat,
-                   ofSubviewAt dividerIndex: Int) -> CGFloat {
-        max(minimumTerminal, bounds.width - minimumFiles - dividerThickness)
-    }
-    func splitViewDidResizeSubviews(_ notification: Notification) {
-        if !arranging, let fileHost, fileHost.frame.width >= 360 {
-            preferredFileWidth = fileHost.frame.width
+    private final class LayoutDelegate: NSObject, NSSplitViewDelegate {
+        func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat,
+                       ofSubviewAt dividerIndex: Int) -> CGFloat {
+            (splitView as? NativeFileWorkspaceSplit)?.minimumTerminal ?? proposedMinimumPosition
+        }
+
+        func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat,
+                       ofSubviewAt dividerIndex: Int) -> CGFloat {
+            guard let workspace = splitView as? NativeFileWorkspaceSplit else { return proposedMaximumPosition }
+            return max(workspace.minimumTerminal, workspace.bounds.width - workspace.minimumFiles - workspace.dividerThickness)
+        }
+
+        func splitViewDidResizeSubviews(_ notification: Notification) {
+            guard let workspace = notification.object as? NativeFileWorkspaceSplit, !workspace.arranging,
+                  let fileHost = workspace.fileHost, fileHost.frame.width >= 360 else { return }
+            workspace.preferredFileWidth = fileHost.frame.width
         }
     }
 }
