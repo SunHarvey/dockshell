@@ -40,11 +40,15 @@ public struct TerminalLogLabels: Sendable {
 /// One connection's bounded text cache. Calls from its owner are ordered and awaited.
 public protocol TerminalLogStore: Sendable {
     /// Starts a new snapshot range within the same connection and retention budget.
-    func beginRecording() async throws
+    func beginRecording(discardPrevious: Bool) async throws
     func append(_ bytes: Data) async throws
     func snapshot(tail: TerminalLogTail) async throws -> Data
     func setLimit(_ bytes: Int) async throws
     func close() async throws
+}
+
+public extension TerminalLogStore {
+    func beginRecording() async throws { try await beginRecording(discardPrevious: false) }
 }
 
 /// Selects storage and performs background export; UI code never opens files itself.

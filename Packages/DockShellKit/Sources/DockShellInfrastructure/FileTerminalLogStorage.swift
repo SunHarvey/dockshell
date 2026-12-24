@@ -59,9 +59,9 @@ private actor FileTerminalLogStore: TerminalLogStore {
     private let worker: TerminalLogFileWorker
     private let files: TerminalLogFiles
     init(worker: TerminalLogFileWorker, files: TerminalLogFiles) { self.worker = worker; self.files = files }
-    func beginRecording() async throws {
+    func beginRecording(discardPrevious: Bool) async throws {
         let files = files
-        try await worker.perform { try files.beginRecording() }
+        try await worker.perform { try files.beginRecording(discardPrevious: discardPrevious) }
     }
     func append(_ bytes: Data) async throws {
         guard String(data: bytes, encoding: .utf8) != nil else { throw TerminalLogError.writeFailed }
@@ -182,8 +182,22 @@ private final class TerminalLogFiles: @unchecked Sendable {
         guard fstat(directoryFD, &info) == 0, info.st_uid == geteuid() else { throw fail("Unexpected log directory owner") }
     }
 
-    func beginRecording() throws {
+    func beginRecording(discardPrevious: Bool) throws {
         guard !closed, directoryFD >= 0 else { throw fail("Log store is closed") }
+        if discardPrevious {
+            // Remove only segments owned by this connection, never user exports.
+            if currentFD >= 0 {
+                let fd = currentFD
+                currentFD = -1
+                guard Darwin.close(fd) == 0 else { throw fail("Cannot close a log segment") }
+            }
+            for segment in segments {
+                try verify(segment)
+                guard unlinkat(directoryFD, segment.name, 0) == 0 else { throw fail("Cannot clear a log segment") }
+            }
+            segments.removeAll()
+            byteCount = 0
+        }
         earlierByteCount = byteCount
         rotated = false
     }

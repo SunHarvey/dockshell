@@ -21,11 +21,10 @@ public struct TerminalMenuLabels: Sendable {
 }
 
 public struct TerminalLogMenuLabels: Sendable {
-    public let export, copy, title, save, start, pause: String
-    public let states: [TerminalLogPhase: String]
-    public init(export: String, copy: String, title: String, save: String, start: String, pause: String, states: [TerminalLogPhase: String]) {
+    public let export, copy, title, save, start, pause, restart: String
+    public init(export: String, copy: String, title: String, save: String, start: String, pause: String, restart: String) {
         self.export = export; self.copy = copy; self.title = title
-        self.save = save; self.start = start; self.pause = pause; self.states = states
+        self.save = save; self.start = start; self.pause = pause; self.restart = restart
     }
 }
 
@@ -162,9 +161,11 @@ private final class DockShellTerminalView: SwiftTerm.TerminalView, TerminalSurfa
         self.logging = logging
         guard let labels = logMenuLabels, let menu, logging != nil, logMenuDelegate == nil else { return }
         menu.addItem(.separator())
-        let status = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        status.identifier = .init("dockshell.log.status")
-        menu.addItem(status)
+        let restart = NSMenuItem(title: labels.restart, action: #selector(restartLogging), keyEquivalent: "")
+        restart.identifier = .init("dockshell.log.restart")
+        restart.target = self
+        restart.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
+        menu.addItem(restart)
         let toggle = NSMenuItem(title: "", action: #selector(toggleLogging), keyEquivalent: "")
         toggle.identifier = .init("dockshell.log.toggle"); toggle.target = self
         menu.addItem(toggle)
@@ -217,14 +218,17 @@ private final class DockShellTerminalView: SwiftTerm.TerminalView, TerminalSurfa
     fileprivate func updateLogMenu() {
         guard let menu, let labels = logMenuLabels else { return }
         for item in menu.items {
-            if item.identifier?.rawValue == "dockshell.log.status" {
-                item.title = labels.states[logging?.currentPhase ?? .off] ?? ""
+            if item.identifier?.rawValue == "dockshell.log.restart" {
+                item.isHidden = logging?.canRestartRecording != true
+                item.isEnabled = !item.isHidden
             } else if item.identifier?.rawValue == "dockshell.log.export" {
                 item.isEnabled = logging?.canExport == true && exportTask == nil
             } else if item.identifier?.rawValue == "dockshell.log.copy" {
                 item.isEnabled = logging?.canExport == true && copyTask == nil
             } else if item.identifier?.rawValue == "dockshell.log.toggle" {
-                item.title = logging?.isRecordingEnabled == true ? labels.pause : labels.start
+                let recording = logging?.isRecordingEnabled == true
+                item.title = recording ? labels.pause : labels.start
+                item.image = NSImage(systemSymbolName: recording ? "pause" : "play", accessibilityDescription: nil)
                 item.isEnabled = logging?.canChangeRecording == true
             }
         }
@@ -233,9 +237,12 @@ private final class DockShellTerminalView: SwiftTerm.TerminalView, TerminalSurfa
     override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
         if item.action == #selector(exportLog) { return logging?.canExport == true && exportTask == nil }
         if item.action == #selector(copyLog) { return logging?.canExport == true && copyTask == nil }
+        if item.action == #selector(restartLogging) { return logging?.canRestartRecording == true }
         if item.action == #selector(toggleLogging) { return logging?.canChangeRecording == true }
         return super.validateUserInterfaceItem(item)
     }
+
+    @objc private func restartLogging() { logging?.restartRecording() }
 
     @objc private func toggleLogging() {
         guard let logging else { return }

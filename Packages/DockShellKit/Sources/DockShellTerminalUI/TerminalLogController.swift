@@ -72,6 +72,20 @@ public final class TerminalLogController: ObservableObject {
         updateCapture(changed: changed, resized: false)
     }
 
+    public var canRestartRecording: Bool { canChangeRecording && isRecordingEnabled && run != nil }
+
+    public func restartRecording() {
+        guard canRestartRecording, let run else { return }
+        // Order deletion after accepted writes and before new output or snapshots.
+        run.beginRecording(discardPrevious: true)
+        guard currentPhase != .failed else { return }
+        // Reseed the current logical line without resetting the terminal feed parser.
+        surface?.setLogCapture(enabled: false, limit: settings.logLimitBytes)
+        _ = surface?.takeLogEvents()
+        surface?.setLogCapture(enabled: true, limit: settings.logLimitBytes)
+        collect()
+    }
+
     private func updateCapture(changed: Bool, resized: Bool) {
         guard currentPhase != .failed else { return }
         if changed && isRecordingEnabled {
@@ -184,7 +198,7 @@ public final class TerminalLogController: ObservableObject {
 final class TerminalLogRun {
     enum Operation {
         case events([TerminalLogEvent], Int)
-        case beginRecording
+        case beginRecording(discardPrevious: Bool)
         case limit(Int)
         case snapshot(TerminalLogTail, CheckedContinuation<Data, any Error>)
         case close
@@ -221,11 +235,14 @@ final class TerminalLogRun {
         } else { queue.append(.events(events, cost)) }
         drain()
     }
-    func beginRecording() {
+    func beginRecording(discardPrevious: Bool = false) {
         guard !failed, !closing else { return }
-        if case .beginRecording? = queue.last { return }
+        if case .beginRecording? = queue.last {
+            if discardPrevious { queue[queue.count - 1] = .beginRecording(discardPrevious: true) }
+            return
+        }
         guard queue.count < 256 else { onError?(.queueFull); finish(incomplete: true); return }
-        queue.append(.beginRecording)
+        queue.append(.beginRecording(discardPrevious: discardPrevious))
         drain()
     }
     func setLimit(_ bytes: Int) {
@@ -264,8 +281,8 @@ final class TerminalLogRun {
                     case let .events(events, cost):
                         queuedBytes -= cost
                         if !failed { try await store?.append(format.encode(events)) }
-                    case .beginRecording:
-                        do { try await store?.beginRecording() }
+                    case let .beginRecording(discardPrevious):
+                        do { try await store?.beginRecording(discardPrevious: discardPrevious) }
                         catch {
                             // A failed boundary must not expose the preceding recording.
                             store = nil

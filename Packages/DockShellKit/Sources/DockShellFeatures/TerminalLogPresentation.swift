@@ -15,9 +15,7 @@ public extension L10n {
             unavailable: string(.terminalUnavailable), logging: TerminalLogMenuLabels(
                 export: string(.logExport), copy: string(.logCopy), title: string(.logExportTitle),
                 save: string(.save), start: string(.logStart), pause: string(.logPause),
-                states: [.off: string(.logStatusOff), .starting: string(.logStatusStarting),
-                    .recording: string(.logStatusRecording), .retained: string(.logStatusRetained),
-                    .failed: string(.logStatusFailed)]))
+                restart: string(.logRestart)))
     }
     func logErrorKey(_ error: TerminalLogError) -> L10nKey {
         switch error {

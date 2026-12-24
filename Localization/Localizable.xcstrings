@@ -3044,6 +3044,23 @@
         }
       }
     },
+    "log.restart": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restart Log Recording"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新记录日志"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "log.start": {
       "localizations": {
         "en": {
@@ -3060,91 +3077,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "log.status.failed": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Log: incomplete; recording stopped"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "日志：记录不完整，已停止"
-          }
-        }
-      }
-    },
-    "log.status.off": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Log: off"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "日志：已关闭"
-          }
-        }
-      }
-    },
-    "log.status.recording": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Log: recording (right-click to export)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "日志：正在记录，右键可导出"
-          }
-        }
-      }
-    },
-    "log.status.retained": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Log: stopped; retained output can be exported"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "日志：已停止，保留内容可导出"
-          }
-        }
-      }
-    },
-    "log.status.starting": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Log: preparing storage"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "日志：正在准备记录"
-          }
-        }
-      }
     },
     "menu.about": {
       "extractionState": "manual",

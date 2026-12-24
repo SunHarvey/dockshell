@@ -270,7 +270,8 @@ enum M101TerminalLoggingVerification {
     private static func files(directory: URL) async throws {
         let root = directory.appendingPathComponent("files")
         let storage = FileTerminalLogStorage(root: root)
-        let first = try await storage.create(connectionID: UUID(), limit: 5_000_000, olderRemoved: "OLDER_REMOVED")
+        let firstID = UUID()
+        let first = try await storage.create(connectionID: firstID, limit: 5_000_000, olderRemoved: "OLDER_REMOVED")
         let secondID = UUID()
         let second = try await storage.create(connectionID: secondID, limit: 5_000_000, olderRemoved: "OLDER_REMOVED")
         let chunk = Data(String(repeating: "retained中文🙂\n", count: 4_000).utf8)
@@ -304,7 +305,11 @@ enum M101TerminalLoggingVerification {
         do { try await storage.export(snapshot, to: directory.appendingPathComponent("symlink.log")); throw failure("Export followed a symlink") }
         catch TerminalLogError.destinationExists { }
         let restarted = Data(String(repeating: "NEW_RECORDING 中文🙂\n", count: 5_000).utf8)
-        try await first.beginRecording()
+        try await first.beginRecording(discardPrevious: true)
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent(firstID.uuidString).path)
+        try check(remaining.isEmpty && (try Data(contentsOf: destination)) == snapshot,
+            "Restart left old segments on disk or removed an export")
+        try check(asText(try await second.snapshot(tail: .empty)) == "OTHER_CONNECTION\n", "Restart affected another connection")
         try await first.append(restarted)
         try await first.setLimit(1_000_000)
         try check(try await first.snapshot(tail: .empty) == restarted,
@@ -391,6 +396,10 @@ enum M101TerminalLoggingVerification {
         guard let toggle = view.menu?.items.first(where: { $0.identifier?.rawValue == "dockshell.log.toggle" }),
               let toggleAction = toggle.action else { throw failure("Current-connection logging control is missing") }
         try check(NSApp.sendAction(toggleAction, to: toggle.target, from: toggle), "Pause menu action did not dispatch")
+        if let menu = view.menu { menu.delegate?.menuNeedsUpdate?(menu) }
+        guard let restart = view.menu?.items.first(where: { $0.identifier?.rawValue == "dockshell.log.restart" }),
+              let restartAction = restart.action else { throw failure("Restart logging menu missing") }
+        try check(restart.isHidden && toggle.title == l10n.string(.logStart), "Paused log menu is incorrect")
         try check(!logger.isRecordingEnabled && settings.settings.logEnabled, "Manual pause changed global preferences")
         try await send("MANUAL_PAUSE_OMITTED\r\nhost:~$ ", channel, controller)
         let paused = asText(try await logger.snapshot())
@@ -398,6 +407,13 @@ enum M101TerminalLoggingVerification {
             "Pausing made the last recording unavailable or kept capturing")
         try check(NSApp.sendAction(toggleAction, to: toggle.target, from: toggle), "Resume menu action did not dispatch")
         try check(asText(try await logger.snapshot()) == "host:~$ ", "Manual restart did not start at the visible prompt")
+        try await send("old command\r\nOLD_RECORDING\r\nhost:~$ ", channel, controller)
+        if let menu = view.menu { menu.delegate?.menuNeedsUpdate?(menu) }
+        try check(!restart.isHidden && restart.title == l10n.string(.logRestart) && toggle.title == l10n.string(.logPause)
+            && view.menu?.items.contains(where: { $0.identifier?.rawValue == "dockshell.log.status" }) == false,
+            "Recording menu is incorrect")
+        try check(NSApp.sendAction(restartAction, to: restart.target, from: restart), "Restart did not dispatch")
+        try check(asText(try await logger.snapshot()) == "host:~$ ", "Restart did not isolate current prompt")
         try await send("ls", channel, controller)
         try check(asText(try await logger.snapshot()) == "host:~$ ls", "Restart lost the current command before Enter")
         try await send("\r\nMANUAL_RESUMED\r\n", channel, controller)
